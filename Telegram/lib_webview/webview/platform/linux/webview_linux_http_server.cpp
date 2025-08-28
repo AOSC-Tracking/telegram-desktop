@@ -129,7 +129,12 @@ bool HttpServer::Private::processRedirect(
 
 	const auto reply = manager.get(request);
 	connect(socket, &QObject::destroyed, reply, &QObject::deleteLater);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 	connect(reply, &QNetworkReply::finished, socket, [=] {
+#else
+	QMetaObject::Connection * const connection = new QMetaObject::Connection;
+	*connection = connect(reply, &QNetworkReply::finished, socket, [=] {
+#endif
 		(void) guard;
 		const auto input = reply->readAll();
 		socket->write("HTTP/1.1 200 OK\r\n");
@@ -153,7 +158,13 @@ bool HttpServer::Private::processRedirect(
 		socket->write("Cache-Control: no-store\r\n");
 		socket->write("\r\n");
 		socket->write(input);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 	}, Qt::SingleShotConnection);
+#else
+		QObject::disconnect(*connection);
+		delete connection;
+	});
+#endif
 
 	return true;
 }
@@ -177,9 +188,18 @@ HttpServer::HttpServer(
 				socket,
 				&QObject::deleteLater);
 
-			connect(socket, &QIODevice::readyRead, this, [=] {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+			connect(socket, &QIODevice::readyRead, socket, [=] {
 				_private->handleRequest(socket);
 			}, Qt::SingleShotConnection);
+#else
+			QMetaObject::Connection * const connection = new QMetaObject::Connection;
+			*connection = QObject::connect(socket, &QIODevice::readyRead, socket, [=] {
+				_private->handleRequest(socket);
+				QObject::disconnect(*connection);
+				delete connection;
+			});
+#endif
 		}
 	});
 }
