@@ -119,23 +119,25 @@ static std::vector<std::pair<uint8_t, std::string>> hostedOnlyFrames(uint32_t ru
         {wire::HostedTheme, FrameBytes(runtime, wire::HostedTheme).str(SandboxRemoteCoding::encodeTheme(WidgetTheme{})).bytes()},
         {wire::Platform, FrameBytes(runtime, wire::Platform).str("say:x").bytes()},
         {wire::PlatformAnswer, FrameBytes(runtime, wire::PlatformAnswer).str("answer").bytes()},
+        {wire::HostedViewportHeight, FrameBytes(runtime, wire::HostedViewportHeight).f64(844).bytes()},
     };
 }
 
-/// The hosting stream's kinds are the documented table's: the eleven numbers, the host's below 64; the engine's end serving a hosting stream still reads 0, 22, 63, 88 and 255 as unknown and the engine's new kinds as the other side's; `HostingOpening`'s fields read back by hand in their order, and a hosted widget's validator is built from its fourth (a bundle of another stamp is refused at its build).
+/// The hosting stream's kinds are the documented table's: the twelve numbers, the host's below 64; the engine's end serving a hosting stream still reads 0, 23, 63, 88 and 255 as unknown and the engine's new kinds as the other side's; `HostingOpening`'s fields read back by hand in their order, and a hosted widget's validator is built from its fourth (a bundle of another stamp is refused at its build).
 TEST(remote_stream_hosted_wire_follows_the_documented_table) {
     using K = SandboxRemoteWire::Kind;
     const std::vector<std::pair<K, uint8_t>> kinds = {
         {K::HostingOpening, wire::HostingOpening}, {K::HostedStart, wire::HostedStart}, {K::HostedTheme, wire::HostedTheme}, {K::Platform, wire::Platform},
-        {K::PlatformAnswer, wire::PlatformAnswer}, {K::PlatformMessage, wire::PlatformMessage}, {K::PlatformRequest, wire::PlatformRequest},
-        {K::ValidatedOps, wire::ValidatedOps}, {K::RendererReady, wire::RendererReady}, {K::Rendered, wire::Rendered}, {K::Nodes, wire::Nodes},
+        {K::PlatformAnswer, wire::PlatformAnswer}, {K::HostedViewportHeight, wire::HostedViewportHeight}, {K::PlatformMessage, wire::PlatformMessage},
+        {K::PlatformRequest, wire::PlatformRequest}, {K::ValidatedOps, wire::ValidatedOps}, {K::RendererReady, wire::RendererReady}, {K::Rendered, wire::Rendered},
+        {K::Nodes, wire::Nodes},
     };
-    CHECK(kinds.size() == 11);
+    CHECK(kinds.size() == 12);
     for (const auto& [kind, number] : kinds) CHECK_MSG(uint8_t(kind) == number, "kind " + std::to_string(number) + " is " + std::to_string(uint8_t(kind)));
-    CHECK(std::count_if(kinds.begin(), kinds.end(), [](const auto& k) { return k.second < 64; }) == 5);
+    CHECK(std::count_if(kinds.begin(), kinds.end(), [](const auto& k) { return k.second < 64; }) == 6);
 
     std::vector<std::pair<std::string, std::string>> ends;
-    for (const int kind : {0, 22, 63, 88, 255}) ends.push_back({FrameBytes(1, uint8_t(kind)).bytes(), "an unknown kind " + std::to_string(kind)});
+    for (const int kind : {0, 23, 63, 88, 255}) ends.push_back({FrameBytes(1, uint8_t(kind)).bytes(), "an unknown kind " + std::to_string(kind)});
     for (const int kind : {96, 97, 98, 99, 100, 101}) ends.push_back({FrameBytes(1, uint8_t(kind)).bytes(), "kind " + std::to_string(kind) + " from the other side"});
     BuiltRenderers built;
     for (const auto& [bytes, reason] : ends) {
@@ -287,6 +289,7 @@ TEST(remote_stream_hosted_engine_opening_and_lockdown) {
     std::string dropped = open1 + close1;
     for (const auto& [kind, bytes] : hostedOnlyFrames(1)) dropped += bytes;
     dropped += FrameBytes(1, wire::SafeArea).str(SandboxRemoteCoding::encodeSafeArea(WidgetContentSafeArea{})).bytes() +
+               FrameBytes(1, wire::DeviceSafeArea).str(SandboxRemoteCoding::encodeDeviceSafeArea(WidgetSafeArea{})).bytes() +
                FrameBytes(1, wire::Data).str(SandboxRemoteCoding::encodeData(WidgetData{})).bytes() + FrameBytes(1, wire::Visible).boolean(1).bytes() +
                FrameBytes(1, wire::Stop).str("why").bytes() + FrameBytes(1, wire::Answer).i64(1).str(SandboxRemoteCoding::encodeOutcome(SandboxRemoteOutcome{})).bytes() +
                FrameBytes(1, wire::Probe).i64(1).str("1").bytes() + FrameBytes(1, wire::IntlAnswer).str("late").bytes();
@@ -306,6 +309,7 @@ TEST(remote_stream_hosted_engine_opening_and_lockdown) {
         {"a hosted start that does not decode", open1 + FrameBytes(1, wire::HostedStart).str("<p>x</p>").str(config).str("{}").bytes(), false, "kind 33 on runtime 1 with a form that does not decode"},
         {"a theme that does not decode", open1 + FrameBytes(1, wire::HostedTheme).str("{\"params\":{}}").bytes(), false, "kind 34 on runtime 1 with a form that does not decode"},
         {"a safe area that does not decode", open1 + FrameBytes(1, wire::SafeArea).str("[]").bytes(), false, "kind 10 on runtime 1 with a form that does not decode"},
+        {"a device safe area that does not decode", open1 + FrameBytes(1, wire::DeviceSafeArea).str("[]").bytes(), false, "kind 22 on runtime 1 with a form that does not decode"},
         {"data that does not decode", open1 + FrameBytes(1, wire::Data).str("null").bytes(), false, "kind 11 on runtime 1 with a form that does not decode"},
         {"an outcome that does not decode", open1 + FrameBytes(1, wire::Answer).i64(1).str("{}").bytes(), false, "kind 17 on runtime 1 with a form that does not decode"},
         {"a hosted start with a field missing", open1 + FrameBytes(1, wire::HostedStart).str("<p>x</p>").str(config).bytes(), false, "kind 33 with a field past the frame's end"},
@@ -409,8 +413,9 @@ TEST(remote_stream_hosted_engine_end_serves_a_widget) {
     CHECK(r->drew("hosted"));
     {
         std::lock_guard<std::mutex> l(r->mutex);
-        CHECK_MSG(r->messages.size() > 2 && r->messages[0].rfind("{\"type\":\"theme\"", 0) == 0 && r->messages[1].find("\"bottom\":24") != std::string::npos,
-                  r->messages.size() > 1 ? r->messages[1] : "");
+        CHECK_MSG(r->messages.size() > 3 && r->messages[0].rfind("{\"type\":\"theme\"", 0) == 0 && r->messages[1].rfind("{\"type\":\"surface\"", 0) == 0 &&
+                      r->messages[2].find("\"bottom\":24") != std::string::npos,
+                  r->messages.size() > 2 ? r->messages[2] : "");
     }
     CHECK_MSG(eventually([&] { return host.probe(1, "n + ' ' + TelegramWidget.chatData") == "INTL-H chat-h"; }), host.probe(1, "TelegramWidget.chatData").value_or("no answer"));
 
@@ -1267,6 +1272,7 @@ public:
     }
     void startHosted(const std::string&, const SandboxConfig&, const SandboxHostedStart&) override {}
     void hostedTheme(const WidgetTheme&) override {}
+    void hostedViewportHeight(double) override {}
     bool platform(const std::string&) override { return false; }
     void start(const std::string&, const SandboxConfig&) override {}
     void event(const std::string&) override {}
@@ -1276,6 +1282,7 @@ public:
     void resize(const std::string&) override {}
     void theme(const std::string&, const std::map<std::string, std::string>&) override {}
     void contentSafeArea(const WidgetContentSafeArea&) override {}
+    void safeArea(const WidgetSafeArea&) override {}
     void setData(const WidgetData&) override {}
     void setVisible(bool) override {}
     void pressBegan() override {}
@@ -1430,6 +1437,7 @@ public:
     }
     void startHosted(const std::string& html, const SandboxConfig& config, const SandboxHostedStart& start) override { inner_->startHosted(html, config, start); }
     void hostedTheme(const WidgetTheme& theme) override { inner_->hostedTheme(theme); }
+    void hostedViewportHeight(double height) override { inner_->hostedViewportHeight(height); }
     bool platform(const std::string& message) override { return inner_->platform(message); }
     void kept() override { inner_->kept(); }
     void start(const std::string& html, const SandboxConfig& config) override { inner_->start(html, config); }
@@ -1440,6 +1448,7 @@ public:
     void resize(const std::string& entriesJson) override { inner_->resize(entriesJson); }
     void theme(const std::string& colorScheme, const std::map<std::string, std::string>& themeParams) override { inner_->theme(colorScheme, themeParams); }
     void contentSafeArea(const WidgetContentSafeArea& area) override { inner_->contentSafeArea(area); }
+    void safeArea(const WidgetSafeArea& area) override { inner_->safeArea(area); }
     void setData(const WidgetData& data) override { inner_->setData(data); }
     void setVisible(bool visible) override { inner_->setVisible(visible); }
     void pressBegan() override { inner_->pressBegan(); }

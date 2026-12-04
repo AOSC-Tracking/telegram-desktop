@@ -1,6 +1,8 @@
 //! The engine in process on the real sandbox bundle (packages/desktop/WidgetJS), a few of
 //! packages/desktop/tests/test_main.cpp's engine tests ported by name; the rest run through the C++ suite against
-//! this engine over the stream (`TW_ENGINE_STREAM=rust`).
+//! this engine over the stream (`TW_ENGINE_STREAM=rust`). The places (`surface`) are also compared with the compiled
+//! C++ (`oracle/sdk_policy_oracle`), and the engine's own chat type and resize anchor of a page, which the shim would
+//! hide, are read at the native boundary.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +11,8 @@ use twidget_bundle_stamp::SandboxResources;
 use twidget_engine::*;
 use twidget_js::{Platform, now};
 use twidget_json::Json;
+use twidget_sdk_policy::{WidgetContext, WidgetSurface, surface_name};
+use twidget_testkit::{Comparison, Fields, Oracle, framed};
 
 struct TestPlatform;
 
@@ -42,6 +46,8 @@ struct Seen {
     loaded: bool,
     died: Option<String>,
     stats: usize,
+    /// Each edge `on_resize_anchor` got.
+    anchors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -87,6 +93,9 @@ impl EngineDelegate for Recorder {
     fn on_diag(&self, _: &Engine, kind: &[u8], detail: &[u8]) {
         self.note(|s| s.diags.push((text(kind), text(detail))));
     }
+    fn on_resize_anchor(&self, _: &Engine, edge: &[u8]) {
+        self.note(|s| s.anchors.push(text(edge)));
+    }
     fn on_loaded(&self, _: &Engine) {
         self.note(|s| s.loaded = true);
     }
@@ -103,9 +112,51 @@ fn resources() -> Arc<SandboxResources> {
     Arc::new(SandboxResources::from_directory(dir).expect("the desktop bundles (pnpm build:desktop)"))
 }
 
+/// What `recording_device_inputs` appends to the sandbox bundle: the C++ suite's fixture, which
+/// test_profile_surface.cpp and crates/host/tests/hosted.rs read too, its leading newline parting it from the bundle's
+/// last line; its line ends as a checkout made them (core.autocrlf), which `recording_device_inputs` makes LF.
+const RECORD_DEVICE_INPUTS: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../desktop/tests/fixtures/record-device-inputs.js"));
+
+/// test_profile_surface.cpp's `recordingDeviceInputs`: the shipped bundles, the sandbox's dispatcher wrapped so that
+/// the realm keeps `deviceInputs`, the device's edges of the boot record (`boot:`) and each `deviceSafeArea` input
+/// (`input:`), as the engine wrote them for the widget.
+fn recording_device_inputs() -> Arc<SandboxResources> {
+    sandbox_bundle_with(&RECORD_DEVICE_INPUTS.replace('\r', ""))
+}
+
+/// What `native_boundary` appends to the sandbox bundle.
+const NATIVE_BOUNDARY: &str = concat!(
+    "\n(function (g) { var host = g.__host, dispatch = g.__twDispatch, seen = [];",
+    " Object.defineProperty(g, '__twDispatch', { configurable: true, value: function (kind, arg) {",
+    " if (kind === 'boot') seen.push(JSON.stringify(JSON.parse(arg).config.chatType));",
+    " return dispatch(kind, arg); } });",
+    " Object.defineProperty(g, 'bootChatType', { value: seen });",
+    " Object.defineProperty(g, 'nativeBridge', { value: function (call) { return host('bridge', call); } }); })(globalThis);\n"
+);
+
+/// The shipped bundles with the engine's own decisions in view, past the shim's: the realm keeps `bootChatType`, the
+/// boot record's `chatType` as the engine wrote it, and widget code gets `nativeBridge(call)`, the host's bridge call
+/// with `call` as it is, which the shim would have checked and kept first.
+fn native_boundary() -> Arc<SandboxResources> {
+    sandbox_bundle_with(NATIVE_BOUNDARY)
+}
+
+/// The shipped bundles with `script` after the sandbox bundle's last line, where it runs before the engine captures the
+/// dispatcher and hides the host's globals.
+fn sandbox_bundle_with(script: &str) -> Arc<SandboxResources> {
+    let mut res = (*resources()).clone();
+    res.sandbox_bundle.extend_from_slice(script.as_bytes());
+    Arc::new(res)
+}
+
 fn engine(html: &str, config: SandboxConfig) -> (SandboxEngine, Arc<Recorder>) {
+    engine_on(html, config, resources())
+}
+
+fn engine_on(html: &str, config: SandboxConfig, resources: Arc<SandboxResources>) -> (SandboxEngine, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
-    let engine = SandboxEngine::new(html.as_bytes().to_vec(), config, resources(), Arc::new(NoIntl), Arc::new(TestPlatform)).unwrap();
+    let engine = SandboxEngine::new(html.as_bytes().to_vec(), config, resources, Arc::new(NoIntl), Arc::new(TestPlatform)).unwrap();
     engine.set_delegate(recorder.clone());
     engine.start();
     (engine, recorder)
@@ -190,6 +241,161 @@ fn widget_code_cannot_reach_host_globals() {
     let (engine, r) = engine("<div>x</div>", SandboxConfig::default());
     r.wait("loaded", |s| s.loaded || s.died.is_some());
     assert_eq!(engine.probe(b"typeof __host + typeof __hostBinary + typeof __twDispatch"), b"undefinedundefinedundefined");
+}
+
+/// Probes `code` until it gives something other than `empty`, for at most 20 s; what it gave last.
+fn probe_until(engine: &SandboxEngine, code: &str, empty: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = text(&engine.probe(code.as_bytes()));
+        if got != empty || Instant::now() > deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The bot's profile page (docs/sdk-v1.md §2.19), the engine's half of test_main.cpp's test and of the realm's readings
+/// in test_profile_surface.cpp's: the place and both layers reach the widget from its first line (no corners and no
+/// chat type on a page), two equal device updates fire one safeAreaChanged, the geometry of each place, and the
+/// widget's resize anchor goes nowhere on a page (the shim keeps it there, and the engine drops one that reaches it all
+/// the same). In a bubble the engine gives the widget's realm four zeros for the device's edges, at boot and on every
+/// change (a page's realm gets them as passed), and the anchor reaches the delegate (the bubble's script adds the
+/// page's call to the C++ one).
+#[test]
+fn sdk_profile_surface_layers_height_and_anchor() {
+    use WidgetSurface::{Message, Profile};
+    // The C++ test's checks.
+    assert!(surface::height(Message, 9000.0, 844.0) == 600.0 && surface::height(Message, 10.0, 844.0) == 50.0);
+    assert!(surface::height(Profile, 120.0, 844.0) == 844.0 && surface::height(Profile, 9000.0, 844.0) == surface::PAGE_MAX_HEIGHT);
+    assert!(surface::check_viewport_height(Profile, 844.123) == 844.12 && surface::check_viewport_height(Profile, 4001.0) == 0.0);
+    assert!(surface::check_viewport_height(Message, 844.0) == 0.0 && surface::PAGE_MAX_HEIGHT == 4000.0);
+    // The edges of the merged rule: the viewport's range is checked before it is rounded, a content height that is not
+    // finite counts as 0, a page without a usable viewport is at least 50.
+    for (s, h, want) in [
+        (Profile, 0.5, 0.5f64),
+        (Profile, 0.0, 0.0),
+        (Profile, -1.0, 0.0),
+        (Profile, 4000.0, 4000.0),
+        (Profile, 4000.004, 0.0),
+        (Profile, 0.004, 0.0),
+        (Profile, f64::NAN, 0.0),
+        (Profile, f64::INFINITY, 0.0),
+        (Profile, 844.123, 844.12),
+        (Message, 844.0, 0.0),
+    ] {
+        assert_eq!(surface::check_viewport_height(s, h).to_bits(), want.to_bits(), "check_viewport_height({s:?}, {h})");
+    }
+    for (s, content, viewport, want) in [
+        (Message, f64::NAN, 0.0, 50.0),
+        (Profile, f64::NAN, 844.0, 844.0),
+        (Profile, 120.0, 0.0, 120.0),
+        (Profile, 10.0, 0.0, 50.0),
+        (Profile, 120.0, 844.0, 844.0),
+        (Profile, 9000.0, 844.0, 4000.0),
+        (Message, 9000.0, 844.0, 600.0),
+        (Message, 10.0, 844.0, 50.0),
+    ] {
+        assert_eq!(surface::height(s, content, viewport), want, "height({s:?}, {content}, {viewport})");
+    }
+    assert!(surface::keeps_resize_anchor(Message) && !surface::keeps_resize_anchor(Profile));
+
+    let mut page_config = SandboxConfig::default();
+    // A page has no chat: null for the widget.
+    page_config.context = WidgetContext { surface: Profile, chat_type: b"private".to_vec(), ..WidgetContext::default() };
+    // Past the old ranges: as passed on a page; negative: 0 for the widget.
+    page_config.safe_area = WidgetSafeArea { top: 120.0, bottom: 34.0, left: -5.0, ..WidgetSafeArea::default() };
+    // No corners on a page: 0 for the widget.
+    page_config.content_safe_area =
+        WidgetContentSafeArea { top: 90.0, bottom: 150.0, left: 40.0, corner_right: 64.0, ..WidgetContentSafeArea::default() };
+    let (page, r) = engine_on(
+        concat!(
+            "<p>x</p><script>var log = [], d = TelegramWidget.safeAreaInset, c = TelegramWidget.contentSafeAreaInset;",
+            "var place = [TelegramWidget.surface, d.top, d.bottom, d.left, c.top, c.bottom, c.left, c.cornerRight, String(TelegramWidget.chatType)].join(':');",
+            "TelegramWidget.onEvent('safeAreaChanged', function () { var a = TelegramWidget.safeAreaInset; log.push([a.top, a.left, a.right, a.bottom, Object.isFrozen(a), a !== d].join(':')); });",
+            "TelegramWidget.setResizeAnchor('bottom');</script>"
+        ),
+        page_config,
+        recording_device_inputs(),
+    );
+    r.wait("the page loaded", |s| s.loaded || s.died.is_some());
+    assert_eq!(text(&page.probe(b"place")), "profile:120:34:0:90:150:40:0:null");
+    // A page's realm gets the edges as passed, at boot and on every change (the shim checks them).
+    let edges_given = r#"{"top":120,"right":0,"bottom":34,"left":-5}"#;
+    assert_eq!(text(&page.probe(b"deviceInputs.join(' ')")), format!("boot:{edges_given}"));
+    {
+        let seen = r.seen.lock().unwrap();
+        assert!(seen.died.is_none(), "{:?}", seen.died);
+        assert!(seen.anchors.is_empty(), "a page's anchor reached the delegate: {:?}", seen.anchors);
+        assert!(!seen.diags.iter().any(|(k, _)| k == "bridge-rejected"), "{:?}", seen.diags);
+    }
+    let turned = WidgetSafeArea { left: 59.0, right: 59.0, bottom: 21.0, ..WidgetSafeArea::default() };
+    page.safe_area(turned);
+    page.safe_area(turned);
+    assert_eq!(probe_until(&page, "log.join('|')", ""), "0:59:59:21:true:true");
+    let turned_given = r#"{"top":0,"right":59,"bottom":21,"left":59}"#;
+    assert_eq!(
+        probe_until(&page, "deviceInputs.length > 2 ? deviceInputs.join(' ') : ''", ""),
+        format!("boot:{edges_given} input:{turned_given} input:{turned_given}")
+    );
+    assert!(r.seen.lock().unwrap().anchors.is_empty());
+    drop(page);
+
+    let bubble_config = SandboxConfig { safe_area: WidgetSafeArea { top: 47.0, ..WidgetSafeArea::default() }, ..SandboxConfig::default() };
+    let (bubble, r) = engine_on(
+        "<script>var s = TelegramWidget.surface + ':' + JSON.stringify(TelegramWidget.safeAreaInset);TelegramWidget.setResizeAnchor('bottom');</script>",
+        bubble_config,
+        recording_device_inputs(),
+    );
+    r.wait("the bubble's anchor", |s| !s.anchors.is_empty() || s.died.is_some());
+    assert_eq!(r.seen.lock().unwrap().anchors, ["bottom"]);
+    let none = r#"{"top":0,"right":0,"bottom":0,"left":0}"#;
+    assert_eq!(text(&bubble.probe(b"s")), format!("message:{none}"));
+    // The edges never reach a bubble's realm, at boot or later.
+    bubble.safe_area(turned);
+    assert_eq!(probe_until(&bubble, "deviceInputs.length > 1 ? deviceInputs.join(' ') : ''", ""), format!("boot:{none} input:{none}"));
+}
+
+/// The engine's own half of the place's chat type and resize anchor, which the shim would hide (it nulls a page's
+/// chat type and keeps a page's anchor from the host): with a private chat supplied outside a copy and a preview, the
+/// boot record has no chat type on a page and the supplied one in a bubble, and a checked bottom anchor that reaches
+/// the native bridge goes nowhere on a page and to the delegate once in a bubble.
+#[test]
+fn sdk_profile_surface_chat_type_and_anchor_at_the_native_boundary() {
+    for (surface, chat_type, anchors) in
+        [(WidgetSurface::Profile, "null", &[][..]), (WidgetSurface::Message, "\"private\"", &["bottom"][..])]
+    {
+        let context = WidgetContext { surface, chat_type: b"private".to_vec(), ..WidgetContext::default() };
+        let (engine, r) = engine_on(
+            "<p>x</p><script>var sent = 'sent:' + nativeBridge(JSON.stringify(['setResizeAnchor', ['bottom']]));</script>",
+            SandboxConfig { context, ..SandboxConfig::default() },
+            native_boundary(),
+        );
+        r.wait("the widget loaded", |s| s.loaded || s.died.is_some());
+        assert_eq!(text(&engine.probe(b"bootChatType.join(' ')")), chat_type, "{surface:?}'s boot record");
+        // The call came back from the native bridge, which took it as a valid one (no bridge-rejected below).
+        assert_eq!(text(&engine.probe(b"sent")), "sent:undefined", "{surface:?}");
+        let seen = r.seen.lock().unwrap();
+        assert!(seen.died.is_none(), "{surface:?}: {:?}", seen.died);
+        assert!(!seen.diags.iter().any(|(k, _)| k == "bridge-rejected"), "{surface:?}: {:?}", seen.diags);
+        assert_eq!(seen.anchors, anchors, "{surface:?}'s anchors at the delegate");
+    }
+}
+
+/// The places against the compiled C++ (`oracle/sdk_policy_oracle`, record 'P'): each place's wire name, whether its
+/// resize anchor moves anything and the three height limits of `sandbox_engine.h`. Skipped without
+/// `TWIDGET_ORACLE_DIR`; `tools/gate.py` sets it.
+#[test]
+fn surfaces_alike() {
+    let Some(oracle) = Oracle::find("sdk_policy_oracle") else { return };
+    let mut c = Comparison::new();
+    for (byte, place) in [(0u8, WidgetSurface::Message), (1, WidgetSurface::Profile)] {
+        let mut f = Fields::new();
+        f.str(surface_name(place).as_bytes()).flag(surface::keeps_resize_anchor(place));
+        f.f64(surface::MIN_HEIGHT).f64(surface::MESSAGE_MAX_HEIGHT).f64(surface::PAGE_MAX_HEIGHT);
+        c.case(&framed(b'P', &[byte]), (1, f.take()), format!("the place {place:?}"));
+    }
+    assert_eq!(c.check(&oracle), [0, 2, 0]);
 }
 
 type Diags = Arc<Mutex<Vec<(String, String)>>>;

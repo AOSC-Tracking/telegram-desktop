@@ -365,7 +365,10 @@ public:
         std::optional<std::string> anchor = sdk::checkResizeAnchor(edge);
         if (!anchor) return violation("resize anchor " + edge.substr(0, 16));
         if (Admitted admitted = admit(anchor->size())) {
-            deliver(std::move(admitted), [anchor = std::move(*anchor)](SandboxEngine& engine, SandboxEngineDelegate& delegate) { delegate.onResizeAnchor(engine, anchor); });
+            // A profile page never moves when its height changes, whatever the engine's side reports: the host's own place decides, as the engine's check does in process.
+            deliver(std::move(admitted), [anchor = std::move(*anchor)](SandboxEngine& engine, SandboxEngineDelegate& delegate) {
+                if (surface::keepsResizeAnchor(engine.config_.context.surface)) delegate.onResizeAnchor(engine, anchor);
+            });
         }
     }
 
@@ -867,6 +870,13 @@ void SandboxEngine::hostedTheme(const WidgetTheme& theme) {
     });
 }
 
+void SandboxEngine::hostedViewportHeight(double height) {
+    if (!hosted_) return;
+    thread_.async([this, height] {
+        if (!dead_) hosted_->hostedViewportHeight(height);
+    });
+}
+
 void SandboxEngine::platform(std::string message) {
     if (!hosted_) return;
     thread_.async([this, message = std::move(message)] {
@@ -999,7 +1009,8 @@ void SandboxEngine::clientRequest(int64_t id, const std::optional<WidgetRequest>
         });
     });
     if (!delegate_) return respond.unsupported();
-    if (request) delegate_->onBridgeRequest(*this, *request, std::move(respond));
+    // Background or not is this gate's verdict: the engine's side sends only the data and the wallet flag.
+    if (request) delegate_->onBridgeRequest(*this, WidgetRequest{.data = request->data, .wallet = request->wallet, .background = verdict == sdk::RequestVerdict::Background}, std::move(respond));
     else delegate_->onBridgeWallet(*this, *wallet, std::move(respond));
 }
 

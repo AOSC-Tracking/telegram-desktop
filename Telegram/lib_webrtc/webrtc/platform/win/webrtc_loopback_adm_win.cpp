@@ -6,10 +6,18 @@
 //
 #include "webrtc/platform/win/webrtc_loopback_adm_win.h"
 
+#include "base/platform/win/base_windows_safe_library.h"
+
+#include <QtCore/QOperatingSystemVersion>
+
+#include <audioclientactivationparams.h>
+
 #include <rtc_base/logging.h>
 #include <modules/audio_processing/include/audio_processing.h>
 #include <modules/audio_processing/include/audio_frame_proxies.h>
 #include <api/audio/audio_frame.h>
+#include <api/audio/builtin_audio_processing_builder.h>
+#include <api/environment/environment_factory.h>
 
 extern "C" {
 #include <libswresample/swresample.h>
@@ -61,6 +69,81 @@ struct FarEnd {
 std::atomic<bool> LoopbackCaptureActive/* = false*/;
 FarEnd LoopbackFarEnd/* = { .. 0 .. }*/;
 
+HRESULT(__stdcall *ActivateAudioInterfaceAsync)(
+	LPCWSTR deviceInterfacePath,
+	REFIID riid,
+	PROPVARIANT *activationParams,
+	IActivateAudioInterfaceCompletionHandler *completionHandler,
+	IActivateAudioInterfaceAsyncOperation **activationOperation);
+
+class ActivationHandler
+	: public winrt::implements<
+		ActivationHandler,
+		IActivateAudioInterfaceCompletionHandler> {
+public:
+	HRESULT STDMETHODCALLTYPE ActivateCompleted(
+		IActivateAudioInterfaceAsyncOperation *operation) override;
+
+	[[nodiscard]] winrt::com_ptr<IAudioClient> wait() const;
+
+private:
+	winrt::handle _completed{ CreateEvent(nullptr, TRUE, FALSE, nullptr) };
+	winrt::com_ptr<IAudioClient> _client;
+
+};
+
+HRESULT STDMETHODCALLTYPE ActivationHandler::ActivateCompleted(
+		IActivateAudioInterfaceAsyncOperation *operation) {
+	auto result = HRESULT();
+	auto activated = winrt::com_ptr<IUnknown>();
+	if (SUCCEEDED(operation->GetActivateResult(&result, activated.put()))
+		&& SUCCEEDED(result)) {
+		_client = activated.try_as<IAudioClient>();
+	}
+	SetEvent(_completed.get());
+	return S_OK;
+}
+
+winrt::com_ptr<IAudioClient> ActivationHandler::wait() const {
+	return (WaitForSingleObject(_completed.get(), INFINITE) == WAIT_OBJECT_0)
+		? _client
+		: nullptr;
+}
+
+[[nodiscard]] winrt::com_ptr<IAudioClient> ActivateProcessLoopbackClient() {
+	static const auto loaded = [] {
+		const auto mmdevapi = base::Platform::SafeLoadLibrary(L"mmdevapi.dll");
+		return base::Platform::LoadMethod(
+			mmdevapi,
+			"ActivateAudioInterfaceAsync",
+			ActivateAudioInterfaceAsync);
+	}();
+	if (!loaded) {
+		return nullptr;
+	}
+
+	auto params = AUDIOCLIENT_ACTIVATION_PARAMS();
+	params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+	params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+	params.ProcessLoopbackParams.ProcessLoopbackMode
+		= PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+
+	auto variant = PROPVARIANT();
+	variant.vt = VT_BLOB;
+	variant.blob.cbSize = sizeof(params);
+	variant.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+	const auto handler = winrt::make_self<ActivationHandler>();
+	auto operation = winrt::com_ptr<IActivateAudioInterfaceAsyncOperation>();
+	const auto hr = ActivateAudioInterfaceAsync(
+		VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+		__uuidof(IAudioClient),
+		&variant,
+		handler.get(),
+		operation.put());
+	return SUCCEEDED(hr) ? handler->wait() : nullptr;
+}
+
 void SetStringToArray(const std::string &string, char *array, int size) {
 	const auto length = std::min(int(string.size()), size - 1);
 	if (length > 0) {
@@ -70,14 +153,11 @@ void SetStringToArray(const std::string &string, char *array, int size) {
 }
 
 [[nodiscard]] auto CreateAudioProcessing()
--> rtc::scoped_refptr<webrtc::AudioProcessing> {
-	auto result = webrtc::AudioProcessingBuilder().Create();
-
+-> webrtc::scoped_refptr<webrtc::AudioProcessing> {
 	auto config = webrtc::AudioProcessing::Config();
 	config.echo_canceller.enabled = true;
-	config.echo_canceller.mobile_mode = true;
-	result->ApplyConfig(config);
-	return result;
+	return webrtc::BuiltinAudioProcessingBuilder(config).Build(
+		webrtc::CreateEnvironment());
 }
 
 [[nodiscard]] AVChannelLayout DefaultChannelLayout(int channels) {
@@ -230,10 +310,18 @@ std::optional<crl::time> LoopbackCaptureTakeFarEnd(
 
 AudioDeviceLoopbackWin::AudioDeviceLoopbackWin(
 	webrtc::TaskQueueFactory *taskQueueFactory)
-: _audioDeviceBuffer(taskQueueFactory)
-, _audioProcessing(CreateAudioProcessing())
+: _audioDeviceBuffer(webrtc::CreateEnvironment(taskQueueFactory))
 , _audioSamplesReadyEvent(CreateEvent(nullptr, FALSE, FALSE, nullptr))
-, _captureThreadShutdownEvent(CreateEvent(nullptr, FALSE, FALSE, nullptr)) {
+, _captureThreadShutdownEvent(CreateEvent(nullptr, FALSE, FALSE, nullptr))
+, _processLoopback(QOperatingSystemVersion::current()
+	>= QOperatingSystemVersion(
+		QOperatingSystemVersion::Windows,
+		10,
+		0,
+		20348)) {
+	if (!_processLoopback) {
+		_audioProcessing = CreateAudioProcessing();
+	}
 }
 
 AudioDeviceLoopbackWin::~AudioDeviceLoopbackWin() {
@@ -617,6 +705,55 @@ void AudioDeviceLoopbackWin::openAudioClient() {
 	}
 }
 
+void AudioDeviceLoopbackWin::openProcessLoopbackClient() {
+	if (_recordingFailed) {
+		return;
+	}
+	auto hr = HRESULT();
+
+	_audioClient = ActivateProcessLoopbackClient();
+	if (!_audioClient) {
+		return captureFailed("Failed to activate process loopback.");
+	}
+
+	auto format = WAVEFORMATEX();
+	format.wFormatTag = WAVE_FORMAT_PCM;
+	format.nChannels = kWantedChannels;
+	format.nSamplesPerSec = kWantedFrequency;
+	format.wBitsPerSample = kWantedBitsPerSample;
+	format.nBlockAlign = kWantedFrameSize;
+	format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+
+	_deviceFrameSize = format.nBlockAlign;
+	_deviceFrequencyMultiplier = 10'000'000. / format.nSamplesPerSec;
+
+	hr = _audioClient->Initialize(
+		AUDCLNT_SHAREMODE_SHARED,
+		AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+		100 * 1000 * 10,
+		0,
+		&format,
+		nullptr);
+	if (FAILED(hr)) {
+		return captureFailed("Failed to initialize IAudioClient.");
+	}
+
+	hr = _audioClient->GetBufferSize(&_bufferSizeFrames);
+	if (FAILED(hr)) {
+		return captureFailed("Failed to get IAudioClient buffer size.");
+	}
+
+	hr = _audioClient->SetEventHandle(_audioSamplesReadyEvent);
+	if (FAILED(hr)) {
+		return captureFailed("Failed to set IAudioClient event handle.");
+	}
+
+	hr = _audioClient->GetService(IID_PPV_ARGS(_audioCaptureClient.put()));
+	if (FAILED(hr)) {
+		return captureFailed("Failed to get IAudioCaptureClient.");
+	}
+}
+
 bool AudioDeviceLoopbackWin::setupResampler(const WAVEFORMATEX &format) {
 	if (format.nBlockAlign != format.nChannels * format.wBitsPerSample / 8
 		|| format.nSamplesPerSec < kMinFrequency
@@ -731,6 +868,8 @@ void AudioDeviceLoopbackWin::ensureResampleSpaceAvailable(int samples) {
 void AudioDeviceLoopbackWin::openRecordingDevice() {
 	if (_audioCaptureClient) {
 		return;
+	} else if (_processLoopback) {
+		return openProcessLoopbackClient();
 	}
 
 	openPlaybackDeviceForCapture();
@@ -891,9 +1030,9 @@ void AudioDeviceLoopbackWin::processData() {
 
 	while (samplesAvailable >= kWantedPartSize) {
 		const auto bytesToProcess = kWantedPartSize * kWantedFrameSize;
-		const auto delay = LoopbackCaptureTakeFarEnd(
-			*_renderedFrame,
-			whenCaptured());
+		const auto delay = _processLoopback
+			? std::optional<crl::time>()
+			: LoopbackCaptureTakeFarEnd(*_renderedFrame, whenCaptured());
 
 		if (delay.has_value()) {
 			// Testing ideal echo cancellation environment.
@@ -955,6 +1094,10 @@ int32_t AudioDeviceLoopbackWin::StartRecording() {
 	}
 	_audioDeviceBuffer.StartRecording();
 	startCaptureOnThread();
+	if (!_recording) {
+		stopCaptureOnThread();
+		closeRecordingDevice();
+	}
 	return 0;
 }
 
@@ -1014,15 +1157,18 @@ DWORD AudioDeviceLoopbackWin::runCaptureThread() {
 void AudioDeviceLoopbackWin::startCaptureOnThread() {
 	auto hr = HRESULT();
 
-	LoopbackCaptureActive = true;
-
-	if (!_audioClient) {
+	if (_recordingFailed) {
+		return;
+	} else if (!_audioClient) {
 		return captureFailed("IAudioClient not created.");
 	}
 
 	_thread = CreateThread(NULL, 0, CaptureThreadMethod, this, 0, nullptr);
 	if (!_thread) {
 		return captureFailed("Failed to create thread.");
+	}
+	if (!_processLoopback) {
+		LoopbackCaptureActive = true;
 	}
 
 	SetThreadPriority(_thread, THREAD_PRIORITY_TIME_CRITICAL);
@@ -1032,35 +1178,29 @@ void AudioDeviceLoopbackWin::startCaptureOnThread() {
 		return captureFailed("IAudioClient could not Start.");
 	}
 
-	hr = _audioRenderClientForLoopback->Start();
-	if (FAILED(hr)) {
-		return captureFailed("IAudioClient for loopback could not Start.");
+	if (!_processLoopback) {
+		hr = _audioRenderClientForLoopback->Start();
+		if (FAILED(hr)) {
+			return captureFailed("IAudioClient for loopback could not Start.");
+		}
 	}
 
 	_recording = true;
-
-	if (_recordingFailed) {
-		closeRecordingDevice();
-	}
 }
 
 void AudioDeviceLoopbackWin::stopCaptureOnThread() {
-	if (!_recording || !_thread) {
-		return;
+	if (_thread) {
+		SetEvent(_captureThreadShutdownEvent);
+		WaitForSingleObject(_thread, INFINITE);
+
+		CloseHandle(_thread);
+		_thread = nullptr;
+		ResetEvent(_captureThreadShutdownEvent);
+
+		LoopbackCaptureActive = false;
 	}
 	_recording = false;
-	if (_recordingFailed) {
-		return;
-	}
-	SetEvent(_captureThreadShutdownEvent);
 	_audioDeviceBuffer.StopRecording();
-	WaitForSingleObject(_thread, INFINITE);
-
-	CloseHandle(_thread);
-	_thread = nullptr;
-	ResetEvent(_captureThreadShutdownEvent);
-
-	LoopbackCaptureActive = false;
 }
 
 int32_t AudioDeviceLoopbackWin::StopRecording() {

@@ -1,7 +1,8 @@
 //! `serve_hosting` end to end on the shipped bundles (packages/desktop/WidgetJS) over an in-memory stream, with a
 //! renderer of the test's: what the C++ suite cannot reach of the hosted end in Rust (the Rust renderer seam, the
-//! hosting refusals of either opening, the factory's failures as the reasons the host reads), and the glue's small
-//! helpers. The rest runs through the C++ suite against this end (`TW_ENGINE_HOSTED=stream TW_ENGINE_END=rust`).
+//! hosting refusals of either opening, the factory's failures as the reasons the host reads), the engine process's
+//! half of the C++ profile page's two cases ported under their names, and the glue's small helpers. The rest
+//! runs through the C++ suite against this end (`TW_ENGINE_HOSTED=stream TW_ENGINE_END=rust`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,14 +10,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use twidget_bundle_stamp::SandboxResources;
-use twidget_engine::{SandboxConfig, SandboxHostedStart};
+use twidget_engine::{SandboxConfig, SandboxHostedStart, WidgetContentSafeArea, WidgetSafeArea, WidgetTheme};
 use twidget_host::*;
 use twidget_js::{Platform, now};
 use twidget_json::Json;
-use twidget_server::coding::{encode_config, encode_hosted_start};
+use twidget_sdk_policy::WidgetSurface;
+use twidget_server::coding::{encode_config, encode_device_safe_area, encode_hosted_start, encode_safe_area, encode_theme};
 use twidget_stream::{Field, FrameReader, Kind, MAX_FRAME_BYTES, Side, Stream, VERSION, encode};
 
 const BUILD: &[u8] = b"rust-hosted-tests";
+
+/// A config and a hosted start as a client wrote them before the bot's profile page (no `context.surface`, no
+/// `safeArea`, no `viewportHeight`), by hand, so the defaults are read from the form an older client sends and not
+/// from what this workspace's encoder writes: a bubble 300 px wide whose host asks for the validated batches.
+const LEGACY_CONFIG: &str = concat!(
+    "{\"memoryLimitBytes\":8388608,\"cpuLimitMs\":500,\"cpuQuotaMs\":300,\"cpuQuotaWindowMs\":1000,\"cpuKillAfterMs\":0,",
+    "\"mainThreadQuotaMs\":100,\"maxTimers\":64,\"visible\":true,\"innerWidth\":300,\"innerHeight\":300,\"devicePixelRatio\":1,",
+    "\"theme\":\"light\",\"themeParams\":{},\"locale\":\"en-US\",",
+    "\"contentSafeArea\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"cornerLeft\":0,\"cornerRight\":0},",
+    "\"storage\":{\"local\":{},\"session\":{}},\"data\":{\"chatData\":null,\"publicData\":null},",
+    "\"context\":{\"isCopy\":false,\"canQuery\":false,\"backgroundQuery\":false,\"preview\":false,\"wallet\":false,\"chatType\":\"\"},",
+    "\"policy\":\"strict\",\"features\":[]}"
+);
+const LEGACY_START: &str = concat!(
+    "{\"theme\":{\"colorScheme\":\"light\",\"params\":{},\"button\":{},\"text\":{}},",
+    "\"stoppedLabel\":\"Widget stopped\",\"validatedOps\":true}"
+);
 
 struct TestPlatform;
 
@@ -159,12 +178,13 @@ impl Host {
     fn hosted_start(&self, runtime: u32, html: &str, validated_ops: bool) {
         let config = SandboxConfig { inner_width: 300.0, ..SandboxConfig::default() };
         let start = SandboxHostedStart { validated_ops, ..SandboxHostedStart::default() };
+        self.hosted_start_forms(runtime, html, &encode_config(&config), &encode_hosted_start(&start));
+    }
+
+    /// The route opened and its hosted start with these coded forms.
+    fn hosted_start_forms(&self, runtime: u32, html: &str, config: &[u8], start: &[u8]) {
         self.send(runtime, Kind::Open, &[]);
-        self.send(
-            runtime,
-            Kind::HostedStart,
-            &[Field::Str(html.as_bytes()), Field::Str(&encode_config(&config)), Field::Str(&encode_hosted_start(&start))],
-        );
+        self.send(runtime, Kind::HostedStart, &[Field::Str(html.as_bytes()), Field::Str(config), Field::Str(start)]);
     }
 
     fn all(&self) -> Vec<Seen> {
@@ -191,6 +211,12 @@ impl Host {
 
     fn count(&self, runtime: u32, kind: Kind) -> usize {
         self.all().iter().filter(|s| s.runtime == runtime && s.kind == kind).count()
+    }
+
+    /// Probe `seq` on `runtime` and its answer, matched by both.
+    fn probe(&self, runtime: u32, seq: i64, code: &str) -> String {
+        self.send(runtime, Kind::Probe, &[Field::I64(seq), Field::Str(code.as_bytes())]);
+        self.wait("the probe's answer", |s| s.runtime == runtime && s.kind == Kind::ProbeAnswer && s.number == seq).first()
     }
 
     fn finish(mut self) {
@@ -257,6 +283,53 @@ fn serving(engine: Arc<End>, renderers: Option<HostedRendererFactory>) -> std::t
     std::thread::spawn(move || serve_hosting(engine, BUILD, None, Arc::new(TestPlatform), renderers))
 }
 
+/// A hosting stream of its own, the host's side and the serving thread owned together from before the opening:
+/// `finish` ends the pair and gives what serving ended with; dropped without it (a failed assertion unwinding past
+/// it), it ends the pair too, which wakes the host's reader and the serving loop, and joins both, whatever they ended
+/// with.
+struct Hosting {
+    host: Host,
+    served: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+impl Hosting {
+    /// Past its `Ready`, its renderers' messages in `sent`.
+    fn new(res: &SandboxResources, sent: &Arc<Mutex<Vec<String>>>) -> Hosting {
+        let (host_end, engine_end) = pair();
+        let served = serving(engine_end, Some(test_renderers(Arc::clone(sent), Arc::new(AtomicUsize::new(0)))));
+        let hosting = Hosting { host: Host::new(host_end), served: Some(served) };
+        hosting.host.opening(Kind::HostingOpening, res);
+        hosting.host.wait("Ready", |s| s.kind == Kind::Ready);
+        hosting
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.host.end.shutdown();
+        if let Some(reader) = self.host.reader.take() {
+            reader.join().unwrap();
+        }
+        self.served.take().expect("served").join().unwrap()
+    }
+}
+
+impl Drop for Hosting {
+    fn drop(&mut self) {
+        self.host.end.shutdown();
+        // No second panic while a failed assertion unwinds: a worker that ended in one is joined all the same.
+        if let Some(reader) = self.host.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(served) = self.served.take() {
+            let _ = served.join();
+        }
+    }
+}
+
+/// A renderer message's `type`.
+fn type_of(message: &str) -> String {
+    Json::parse(message.as_bytes()).map_or_else(String::new, |m| String::from_utf8_lossy(m.get("type").as_str()).into_owned())
+}
+
 #[test]
 fn serves_a_hosted_widget_and_keeps_its_renderer_past_its_death() {
     let res = resources();
@@ -267,7 +340,8 @@ fn serves_a_hosted_widget_and_keeps_its_renderer_past_its_death() {
     let host = Host::new(host_end);
     host.opening(Kind::HostingOpening, &res);
     host.wait("Ready", |s| s.kind == Kind::Ready);
-    host.hosted_start(1, "<p id='p'>hello</p>", true);
+    // An older client's forms: a bubble.
+    host.hosted_start_forms(1, "<p id='p'>hello</p>", LEGACY_CONFIG.as_bytes(), LEGACY_START.as_bytes());
     host.wait("Rendered", |s| s.runtime == 1 && s.kind == Kind::Rendered);
     assert_eq!(built.load(Ordering::SeqCst), 1);
     for kind in [Kind::RendererReady, Kind::Loaded, Kind::Nodes] {
@@ -279,8 +353,21 @@ fn serves_a_hosted_widget_and_keeps_its_renderer_past_its_death() {
     for kind in [Kind::Ops, Kind::Query, Kind::Listen, Kind::RequestsFrame, Kind::TaskStarted, Kind::TaskCompleted] {
         assert_eq!(host.count(1, kind), 0, "{kind:?}");
     }
-    let first = sent.lock().unwrap().first().cloned().unwrap_or_default();
-    assert!(first.starts_with("{\"type\":\"theme\""), "{first}");
+    // The served host's start, in the C++ glue's order (widget_host_local.cpp's `localStart`), all before the first
+    // ops: the theme, the place with its viewport, the content's safe area, the device's, the policy.
+    let started = sent.lock().unwrap().clone();
+    assert!(started.len() > 5 && started[0].starts_with("{\"type\":\"theme\""), "{started:?}");
+    assert_eq!(
+        started[1..5],
+        [
+            "{\"type\":\"surface\",\"surface\":\"message\",\"viewportHeight\":0}",
+            "{\"type\":\"safeArea\",\"inset\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"cornerLeft\":0,\"cornerRight\":0}}",
+            "{\"type\":\"deviceSafeArea\",\"inset\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}}",
+            "{\"type\":\"policy\",\"policy\":\"strict\"}",
+        ]
+    );
+    let first_ops = started.iter().position(|m| m.starts_with("{\"type\":\"ops\""));
+    assert!(first_ops.is_some_and(|at| at >= 5), "{started:?}");
 
     host.send(1, Kind::Probe, &[Field::I64(1), Field::Str(b"document.getElementById('p').textContent")]);
     assert_eq!(host.wait("the probe's answer", |s| s.kind == Kind::ProbeAnswer && s.number == 1).first(), "hello");
@@ -308,6 +395,206 @@ fn serves_a_hosted_widget_and_keeps_its_renderer_past_its_death() {
     assert_eq!(served.join().unwrap(), b"");
 }
 
+/// The page of test_profile_surface.cpp's profile case, which the twin of test_main.cpp's loads too (the page there
+/// logs no content layer's event, which that case never reads): the place and both layers read from its first line,
+/// each layer's event logged.
+const PROFILE_PAGE: &str = concat!(
+    "<p>x</p><script>var log = [], clog = [], d = TelegramWidget.safeAreaInset, c = TelegramWidget.contentSafeAreaInset;",
+    "var place = [TelegramWidget.surface, d.top, d.bottom, d.left, c.top, c.bottom, c.left, c.cornerRight, String(TelegramWidget.chatType)].join(':');",
+    "TelegramWidget.onEvent('safeAreaChanged', function () { var a = TelegramWidget.safeAreaInset; log.push([a.top, a.left, a.right, a.bottom, Object.isFrozen(a), a !== d].join(':')); });",
+    "TelegramWidget.onEvent('contentSafeAreaChanged', function () { var a = TelegramWidget.contentSafeAreaInset;",
+    " clog.push([a.top, a.right, a.bottom, a.left, a.cornerLeft, a.cornerRight].join(':')); });",
+    "TelegramWidget.setResizeAnchor('bottom');</script>"
+);
+
+/// What `recording_device_inputs` appends to the sandbox bundle: the C++ suite's fixture, which
+/// test_profile_surface.cpp and crates/engine/tests/engine.rs read too, its leading newline parting it from the bundle's
+/// last line; its line ends as a checkout made them (core.autocrlf), which `recording_device_inputs` makes LF.
+const RECORD_DEVICE_INPUTS: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../desktop/tests/fixtures/record-device-inputs.js"));
+
+/// test_profile_surface.cpp's `recordingDeviceInputs`: the shipped bundles, the sandbox's dispatcher wrapped so that
+/// the realm keeps `deviceInputs`, the device's edges of the boot record (`boot:`) and each `deviceSafeArea` input
+/// (`input:`), as the engine wrote them for the widget.
+fn recording_device_inputs() -> SandboxResources {
+    let mut res = resources();
+    res.sandbox_bundle.extend_from_slice(RECORD_DEVICE_INPUTS.replace('\r', "").as_bytes());
+    res
+}
+
+/// test_main.cpp's `sdk_profile_surface_layers_height_and_anchor`, the engine process's half: a page and a bubble,
+/// each on a hosting stream of its own as `TW_ENGINE_HOSTED=stream` serves the C++ case, with the layers and the
+/// viewport that the config and the start carry. The page's place and both layers reach the widget from its first line
+/// (no corners and no chat on a page), two equal device updates fire one safeAreaChanged, and its resize anchor never
+/// crosses; in a bubble the device's edges are 0 for the widget, and its anchor crosses (the bubble's script adds the
+/// page's call to the C++ one). The height is the glue's own state, which no frame carries: `surface::height`'s twins
+/// and the C++ case in process check it.
+#[test]
+fn sdk_profile_surface_layers_height_and_anchor() {
+    let res = resources();
+    let page_hosting = Hosting::new(&res, &Arc::new(Mutex::new(Vec::new())));
+    let host = &page_hosting.host;
+    let mut config = SandboxConfig { inner_width: 300.0, ..SandboxConfig::default() };
+    config.context.surface = WidgetSurface::Profile;
+    config.context.chat_type = b"private".to_vec(); // a page has no chat: null for the widget
+    // Past the old ranges: as passed on a page; negative: 0 for the widget.
+    config.safe_area = WidgetSafeArea { top: 120.0, bottom: 34.0, left: -5.0, ..WidgetSafeArea::default() };
+    // No corners on a page: 0 for the widget.
+    config.content_safe_area =
+        WidgetContentSafeArea { top: 90.0, bottom: 150.0, left: 40.0, corner_right: 64.0, ..WidgetContentSafeArea::default() };
+    let start = SandboxHostedStart { viewport_height: 844.0, ..SandboxHostedStart::default() };
+    host.hosted_start_forms(1, PROFILE_PAGE, &encode_config(&config), &encode_hosted_start(&start));
+    host.wait("Rendered", |s| s.runtime == 1 && s.kind == Kind::Rendered);
+    assert_eq!(host.probe(1, 1, "place"), "profile:120:34:0:90:150:40:0:null");
+    let turned = WidgetSafeArea { left: 59.0, right: 59.0, bottom: 21.0, ..WidgetSafeArea::default() };
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&turned))]);
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&turned))]);
+    assert_eq!(host.probe(1, 2, "log.join('|')"), "0:59:59:21:true:true");
+    // The widget's `bottom` stopped in the engine process: the client's anchor stays `top`.
+    assert_eq!(host.count(1, Kind::ResizeAnchor), 0);
+    host.send(1, Kind::Close, &[]);
+    assert_eq!(page_hosting.finish(), b"");
+
+    let bubble_hosting = Hosting::new(&res, &Arc::new(Mutex::new(Vec::new())));
+    let host = &bubble_hosting.host;
+    let mut bubble = SandboxConfig { inner_width: 300.0, ..SandboxConfig::default() };
+    bubble.safe_area.top = 47.0;
+    let html = "<script>var s = TelegramWidget.surface + ':' + JSON.stringify(TelegramWidget.safeAreaInset); TelegramWidget.setResizeAnchor('bottom');</script>";
+    host.hosted_start_forms(1, html, &encode_config(&bubble), &encode_hosted_start(&SandboxHostedStart::default()));
+    host.wait("Loaded", |s| s.runtime == 1 && s.kind == Kind::Loaded);
+    assert_eq!(host.probe(1, 1, "s"), "message:{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}");
+    // The control of the page's: a bubble's anchor reaches the client.
+    assert_eq!(host.wait("ResizeAnchor", |s| s.runtime == 1 && s.kind == Kind::ResizeAnchor).first(), "bottom");
+    host.send(1, Kind::Close, &[]);
+    assert_eq!(bubble_hosting.finish(), b"");
+}
+
+/// test_profile_surface.cpp's `sdk_profile_surface_start_and_changes_reach_the_renderer_and_the_widget`, the engine
+/// process's half: a page and a bubble, each on a hosting stream of its own as `TW_ENGINE_HOSTED=stream` serves the C++
+/// case, the renderer's messages read behind the probe barrier. A theme, a device layer and a viewport sent before the
+/// start win over the start's own, and the page's place and both layers reach the widget from its first line; the
+/// renderer gets the theme, the place, the content's layer, the device's and the policy before any op, an empty batch
+/// counted; after the start each device, content and viewport change is resent to it as it comes (two equal device
+/// ones twice, the widget hearing one), the viewport checked to two decimals, one that is not finite as 0. In a bubble
+/// the engine gives the widget's realm four zeros for the device's edges, at boot and on every change, and its renderer
+/// gets them as passed and no viewport; a page's realm gets them as passed. The height a size report gives is the
+/// glue's own state, which no frame carries: the C++ case in process checks it.
+#[test]
+fn sdk_profile_surface_start_and_changes_reach_the_renderer_and_the_widget() {
+    let res = recording_device_inputs();
+    let layers = |sent: &Mutex<Vec<String>>| -> Vec<String> {
+        let sent = sent.lock().unwrap();
+        sent.iter().filter(|m| matches!(type_of(m).as_str(), "surface" | "safeArea" | "deviceSafeArea")).cloned().collect()
+    };
+    let starts = |sent: &[String]| -> Vec<String> { sent.iter().take(5).map(|m| type_of(m)).collect() };
+    let first_ops = |sent: &[String]| sent.iter().position(|m| type_of(m) == "ops");
+
+    let page_sent = Arc::new(Mutex::new(Vec::new()));
+    let page_hosting = Hosting::new(&res, &page_sent);
+    let host = &page_hosting.host;
+    let mut config = SandboxConfig { inner_width: 300.0, ..SandboxConfig::default() };
+    config.context.surface = WidgetSurface::Profile;
+    config.context.chat_type = b"private".to_vec(); // a page has no chat: null for the widget
+    config.safe_area.top = 47.0; // replaced before the start
+    // No corners on a page: 0 for the widget.
+    config.content_safe_area =
+        WidgetContentSafeArea { top: 90.0, bottom: 150.0, left: 40.0, corner_right: 64.0, ..WidgetContentSafeArea::default() };
+    // The client's `setTheme` before its start: the theme frame, and the start with that theme.
+    let tinted = WidgetTheme { params: [(b"bg_color".to_vec(), b"#FFAA22".to_vec())].into(), ..WidgetTheme::default() };
+    let start = SandboxHostedStart { theme: tinted.clone(), viewport_height: 600.0, ..SandboxHostedStart::default() }; // replaced before the start
+    // Past the old ranges, as passed on a page; the negative side 0 for the widget.
+    let device = WidgetSafeArea { top: 120.0, bottom: 34.0, left: -5.0, ..WidgetSafeArea::default() };
+    // Kept by the runtime until its start, then applied after the start's own values.
+    host.send(1, Kind::Open, &[]);
+    host.send(1, Kind::HostedTheme, &[Field::Str(&encode_theme(&tinted))]);
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&device))]);
+    host.send(1, Kind::HostedViewportHeight, &[Field::F64(844.0)]);
+    host.send(
+        1,
+        Kind::HostedStart,
+        &[Field::Str(PROFILE_PAGE.as_bytes()), Field::Str(&encode_config(&config)), Field::Str(&encode_hosted_start(&start))],
+    );
+    host.wait("Rendered", |s| s.runtime == 1 && s.kind == Kind::Rendered);
+    assert_eq!(host.probe(1, 1, "place"), "profile:120:34:0:90:150:40:0:null");
+    let edges_given = "{\"top\":120,\"right\":0,\"bottom\":34,\"left\":-5}";
+    assert_eq!(host.probe(1, 2, "deviceInputs.join(' ')"), format!("boot:{edges_given}"));
+    assert_eq!(host.probe(1, 3, "TelegramWidget.themeParams.bg_color"), "#ffaa22");
+    let placed = "{\"type\":\"surface\",\"surface\":\"profile\",\"viewportHeight\":844}";
+    let content =
+        "{\"type\":\"safeArea\",\"inset\":{\"top\":90,\"right\":0,\"bottom\":150,\"left\":40,\"cornerLeft\":0,\"cornerRight\":64}}";
+    let edges = format!("{{\"type\":\"deviceSafeArea\",\"inset\":{edges_given}}}");
+    let edges = edges.as_str();
+    {
+        // From the first message on: the theme sent before the start once, as its first message, and no batch before
+        // the policy.
+        let sent = page_sent.lock().unwrap().clone();
+        let first: Vec<String> = sent.iter().take(6).map(|m| type_of(m)).collect();
+        assert_eq!(first, ["theme", "surface", "safeArea", "deviceSafeArea", "policy", "ops"], "{sent:?}");
+        assert_eq!(
+            sent[0],
+            "{\"type\":\"theme\",\"theme\":{\"colorScheme\":\"light\",\"params\":{\"bg_color\":\"#ffaa22\"},\"button\":{},\"text\":{}}}"
+        );
+    }
+    assert_eq!(layers(&page_sent), [placed, content, edges]);
+    let turned = WidgetSafeArea { left: 59.0, right: 59.0, bottom: 21.0, ..WidgetSafeArea::default() };
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&turned))]);
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&turned))]);
+    let chrome = WidgetContentSafeArea { top: 80.0, bottom: 100.0, corner_right: 64.0, ..WidgetContentSafeArea::default() };
+    host.send(1, Kind::SafeArea, &[Field::Str(&encode_safe_area(&chrome))]);
+    host.send(1, Kind::HostedViewportHeight, &[Field::F64(700.123)]);
+    assert_eq!(host.probe(1, 4, "log.join('|') + '#' + clog.join('|')"), "0:59:59:21:true:true#80:0:100:0:0:0");
+    let turned_given = "{\"top\":0,\"right\":59,\"bottom\":21,\"left\":59}";
+    assert_eq!(host.probe(1, 5, "deviceInputs.join(' ')"), format!("boot:{edges_given} input:{turned_given} input:{turned_given}"));
+    let turned_edges = format!("{{\"type\":\"deviceSafeArea\",\"inset\":{turned_given}}}");
+    let turned_edges = turned_edges.as_str();
+    let resent = [
+        placed,
+        content,
+        edges,
+        turned_edges,
+        turned_edges,
+        "{\"type\":\"safeArea\",\"inset\":{\"top\":80,\"right\":0,\"bottom\":100,\"left\":0,\"cornerLeft\":0,\"cornerRight\":64}}",
+        "{\"type\":\"surface\",\"surface\":\"profile\",\"viewportHeight\":700.12}",
+    ];
+    assert_eq!(layers(&page_sent), resent);
+    // A viewport that is not finite crosses as it is, and the served check makes it 0.
+    host.send(1, Kind::HostedViewportHeight, &[Field::F64(f64::NAN)]);
+    assert_eq!(host.probe(1, 6, "log.length + ':' + clog.length"), "1:1");
+    assert_eq!(layers(&page_sent)[resent.len()..], ["{\"type\":\"surface\",\"surface\":\"profile\",\"viewportHeight\":0}"]);
+    host.send(1, Kind::Close, &[]);
+    assert_eq!(page_hosting.finish(), b"");
+
+    let bubble_sent = Arc::new(Mutex::new(Vec::new()));
+    let bubble_hosting = Hosting::new(&res, &bubble_sent);
+    let host = &bubble_hosting.host;
+    let mut bubble = SandboxConfig { inner_width: 300.0, ..SandboxConfig::default() };
+    bubble.safe_area.top = 47.0;
+    let start = SandboxHostedStart { viewport_height: 844.0, ..SandboxHostedStart::default() }; // a bubble has none
+    let html = "<script>var s = TelegramWidget.surface + ':' + JSON.stringify(TelegramWidget.safeAreaInset);</script>";
+    host.hosted_start_forms(1, html, &encode_config(&bubble), &encode_hosted_start(&start));
+    host.wait("Loaded", |s| s.runtime == 1 && s.kind == Kind::Loaded);
+    let none = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}";
+    assert_eq!(host.probe(1, 1, "s"), format!("message:{none}"));
+    let given = "{\"type\":\"deviceSafeArea\",\"inset\":{\"top\":47,\"right\":0,\"bottom\":0,\"left\":0}}";
+    {
+        let sent = bubble_sent.lock().unwrap().clone();
+        assert_eq!(starts(&sent), ["theme", "surface", "safeArea", "deviceSafeArea", "policy"], "{sent:?}");
+        assert_eq!(sent[1], "{\"type\":\"surface\",\"surface\":\"message\",\"viewportHeight\":0}");
+        assert_eq!(sent[3], given);
+        assert!(first_ops(&sent).is_none_or(|at| at >= 5), "{sent:?}");
+    }
+    // The edges never reach a bubble's realm, at boot or later; its renderer gets the change as passed.
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&turned))]);
+    assert_eq!(
+        host.probe(1, 2, "deviceInputs.join(' ') + '#' + JSON.stringify(TelegramWidget.safeAreaInset)"),
+        format!("boot:{none} input:{none}#{none}")
+    );
+    let bubble_edges: Vec<String> = bubble_sent.lock().unwrap().iter().filter(|m| type_of(m) == "deviceSafeArea").cloned().collect();
+    assert_eq!(bubble_edges, [given, turned_edges]);
+    host.send(1, Kind::Close, &[]);
+    assert_eq!(bubble_hosting.finish(), b"");
+}
+
 #[test]
 fn a_hosting_stream_takes_only_its_kinds_and_an_engine_stream_none_of_them() {
     let res = resources();
@@ -322,6 +609,19 @@ fn a_hosting_stream_takes_only_its_kinds_and_an_engine_stream_none_of_them() {
     assert_eq!(String::from_utf8_lossy(&served.join().unwrap()), "kind 3 on runtime 1, which a hosting stream does not take");
     host.finish();
 
+    // A hosting stream takes the device's edges, but a form that is not an object ends serving, as the content's does.
+    // The host's end closes after its frames, so an end that took them all ends with no reason instead of waiting.
+    let (host_end, engine_end) = pair();
+    let served = serving(engine_end, None);
+    let host = Host::new(host_end);
+    host.opening(Kind::HostingOpening, &res);
+    host.wait("Ready", |s| s.kind == Kind::Ready);
+    host.send(1, Kind::Open, &[]);
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(b"[]")]);
+    host.end.shutdown();
+    assert_eq!(String::from_utf8_lossy(&served.join().unwrap()), "kind 22 on runtime 1 with a form that does not decode");
+    host.finish();
+
     // An engine opening on the hosting end: an engine stream, where a hosted start ends serving.
     let (host_end, engine_end) = pair();
     let served = serving(engine_end, None);
@@ -330,6 +630,19 @@ fn a_hosting_stream_takes_only_its_kinds_and_an_engine_stream_none_of_them() {
     host.wait("Ready", |s| s.kind == Kind::Ready);
     host.hosted_start(1, "<p>x</p>", false);
     assert_eq!(String::from_utf8_lossy(&served.join().unwrap()), "kind 33 on runtime 1, which only a hosting stream takes");
+    host.finish();
+
+    // An engine stream takes the device's edges too, never a page's viewport: that is the hosted glue's.
+    let (host_end, engine_end) = pair();
+    let served = serving(engine_end, None);
+    let host = Host::new(host_end);
+    host.opening(Kind::Opening, &res);
+    host.wait("Ready", |s| s.kind == Kind::Ready);
+    host.send(1, Kind::Open, &[]);
+    host.send(1, Kind::DeviceSafeArea, &[Field::Str(&encode_device_safe_area(&WidgetSafeArea { top: 47.0, ..WidgetSafeArea::default() }))]);
+    host.send(1, Kind::HostedViewportHeight, &[Field::F64(844.0)]);
+    host.end.shutdown();
+    assert_eq!(String::from_utf8_lossy(&served.join().unwrap()), "kind 37 on runtime 1, which only a hosting stream takes");
     host.finish();
 
     // The engine-only end refuses a hosting opening as another first kind.

@@ -1942,8 +1942,11 @@ TEST(sdk_content_safe_area_reaches_the_renderer_and_the_widget) {
     CHECK(host.waitLoaded(20));
     {
         std::lock_guard<std::mutex> l(renderer->mutex);
-        CHECK_MSG(renderer->messages.size() > 1 && renderer->messages[1] == "{\"type\":\"safeArea\",\"inset\":{\"top\":99,\"right\":0,\"bottom\":24,\"left\":0,\"cornerLeft\":0,\"cornerRight\":72}}",
-                  renderer->messages.size() > 1 ? renderer->messages[1] : "nothing sent");
+        // The theme, then the place, then both safe-area layers, before any op.
+        CHECK_MSG(renderer->messages.size() > 3 && renderer->messages[1] == "{\"type\":\"surface\",\"surface\":\"message\",\"viewportHeight\":0}" &&
+                      renderer->messages[2] == "{\"type\":\"safeArea\",\"inset\":{\"top\":99,\"right\":0,\"bottom\":24,\"left\":0,\"cornerLeft\":0,\"cornerRight\":72}}" &&
+                      renderer->messages[3] == "{\"type\":\"deviceSafeArea\",\"inset\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}}",
+                  renderer->messages.size() > 2 ? renderer->messages[2] : "nothing sent");
     }
     CHECK_MSG(host.probe("JSON.stringify(first)") == "{\"top\":0,\"right\":0,\"bottom\":24,\"left\":0,\"cornerLeft\":0,\"cornerRight\":72}", host.probe("JSON.stringify(first)"));
     WidgetContentSafeArea rtl;
@@ -2115,6 +2118,57 @@ TEST(sdk_resize_anchor_is_host_state_next_to_the_height) {
     CHECK(plain.waitLoaded(20));
     CHECK(plain.waitRendered(5));
     CHECK(plain.diagnostics().resizeAnchor == "top" && plain.diagnostics().height > 0);
+}
+
+/// The bot's profile page (docs/sdk-v1.md §2.19): the place and both layers reach the renderer and the widget from its
+/// first line (no corners on a page), setSafeArea fires one safeAreaChanged, the page is at least its viewport tall and
+/// at most the (provisional) ceiling, and the widget's resize anchor goes nowhere. In a bubble the device's edges are 0.
+/// The height is the glue's own state, read where the glue is this process's (not hosted); the start's order and the
+/// changes as the renderer and the realm get them are test_profile_surface.cpp's.
+TEST(sdk_profile_surface_layers_height_and_anchor) {
+    CHECK(surface::height(WidgetSurface::Message, 9000, 844) == 600 && surface::height(WidgetSurface::Message, 10, 844) == 50);
+    CHECK(surface::height(WidgetSurface::Profile, 120, 844) == 844 && surface::height(WidgetSurface::Profile, 9000, 844) == surface::kPageMaxHeight);
+    CHECK(surface::checkViewportHeight(WidgetSurface::Profile, 844.123) == 844.12 && surface::checkViewportHeight(WidgetSurface::Profile, 4001) == 0);
+    CHECK(surface::checkViewportHeight(WidgetSurface::Message, 844) == 0 && surface::kPageMaxHeight == 4000);
+    WidgetHostOptions options;
+    options.context.surface = WidgetSurface::Profile;
+    options.context.chatType = "private"; // a page has no chat: null for the widget
+    options.safeArea.top = 120; // past the old ranges: as passed on a page
+    options.safeArea.bottom = 34;
+    options.safeArea.left = -5; // negative: 0 for the widget
+    options.contentSafeArea.top = 90;
+    options.contentSafeArea.bottom = 150;
+    options.contentSafeArea.left = 40;
+    options.contentSafeArea.cornerRight = 64; // no corners on a page: 0 for the widget
+    options.viewportHeight = 844;
+    WidgetHost host("<p>x</p><script>var log = [], d = TelegramWidget.safeAreaInset, c = TelegramWidget.contentSafeAreaInset;"
+                    "var place = [TelegramWidget.surface, d.top, d.bottom, d.left, c.top, c.bottom, c.left, c.cornerRight, String(TelegramWidget.chatType)].join(':');"
+                    "TelegramWidget.onEvent('safeAreaChanged', function () { var a = TelegramWidget.safeAreaInset; log.push([a.top, a.left, a.right, a.bottom, Object.isFrozen(a), a !== d].join(':')); });"
+                    "TelegramWidget.setResizeAnchor('bottom');</script>",
+                    WidgetTheme{}, 390, options, RES,
+                    [](std::shared_ptr<SandboxResources>, const std::string&, double) -> std::unique_ptr<Renderer> { return std::make_unique<GrowingRenderer>(); });
+    host.start();
+    CHECK(host.waitLoaded(20));
+    CHECK(host.waitRendered(5));
+    CHECK_MSG(host.probe("place") == "profile:120:34:0:90:150:40:0:null", host.probe("place"));
+    if (!host.isHosted()) CHECK_MSG(host.diagnostics().height == 844, std::to_string(host.diagnostics().height));
+    CHECK(host.diagnostics().resizeAnchor == "top");
+    WidgetSafeArea turned;
+    turned.left = 59;
+    turned.right = 59;
+    turned.bottom = 21;
+    host.setSafeArea(turned);
+    host.setSafeArea(turned);
+    host.onHostThread([] {});
+    CHECK_MSG(host.probe("log.join('|')") == "0:59:59:21:true:true", host.probe("log.join('|')"));
+    host.destroy();
+    WidgetHostOptions bubbleOptions;
+    bubbleOptions.safeArea.top = 47;
+    WidgetHost bubble("<script>var s = TelegramWidget.surface + ':' + JSON.stringify(TelegramWidget.safeAreaInset);</script>", WidgetTheme{}, 300, bubbleOptions, RES,
+                      [](std::shared_ptr<SandboxResources>, const std::string&, double) -> std::unique_ptr<Renderer> { return std::make_unique<GrowingRenderer>(); });
+    bubble.start();
+    CHECK(bubble.waitLoaded(20));
+    CHECK_MSG(bubble.probe("s") == "message:{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}", bubble.probe("s"));
 }
 
 // ───────────── The bot's data and requests through the real engine and WidgetHost (docs/sdk-v1.md §2.13–§2.15) ─────────────
@@ -2381,7 +2435,7 @@ TEST(sdk_set_data_fires_chat_then_public_data_changed) {
     CHECK(diagsOf(c.host, "data-rejected").empty());
 }
 
-/// A tap sends one request (the client gets only its data) where the message allows requests: an original in a group (`canQuery`) and a live copy (`isCopy`, `canQuery`); the answer resolves with { result }; the second call of the tap is BUSY in the glue's gate and never reaches the client; after the answer the next tap can ask again. The recording host answers inside the delivery: in process that answer is queued before the gate's refusal, behind a remote engine it crosses the channel and comes in either order (`tapOutcomes`).
+/// A tap sends one request (the client gets its data, not `background`) where the message allows requests: an original in a group (`canQuery`) and a live copy (`isCopy`, `canQuery`); the answer resolves with { result }; the second call of the tap is BUSY in the glue's gate and never reaches the client; after the answer the next tap can ask again. The recording host answers inside the delivery: in process that answer is queued before the gate's refusal, behind a remote engine it crosses the channel and comes in either order (`tapOutcomes`).
 TEST(sdk_request_tap_answer_and_busy) {
     SandboxConfig cfg = testConfig();
     cfg.context = messageContext(false, true, false, "group");
@@ -2393,12 +2447,16 @@ TEST(sdk_request_tap_answer_and_busy) {
     r.engine.activationEvent(kTapOnButton, 1);
     const std::string first = "err:tap2:WidgetRequestError:BUSY ok:tap:{\"result\":\"thanks\"}:true";
     CHECK_MSG(probeUntil(r.engine, tapOutcomes(), first) == first, r.engine.probe("log.join(' ')"));
-    CHECK((requestsOf(r.host) == std::vector<WidgetRequest>{{"tap"}}));
+    std::vector<WidgetRequest> got = requestsOf(r.host);
+    CHECK((got == std::vector<WidgetRequest>{{"tap"}}));
+    CHECK(got.size() == 1 && !got[0].background); // `==` ignores the bit
     r.engine.activationEvent(kTapOnButton, 2);
     const std::string second = "err:tap2:WidgetRequestError:BUSY ok:tap:{\"result\":\"again\"}:true";
     CHECK_MSG(probeUntil(r.engine, tapOutcomes(2), second) == second, r.engine.probe("log.join(' ')"));
     CHECK(r.engine.probe("log.length") == "4" && r.engine.probe(tapOutcomes(0, 2)) == first);
-    CHECK((requestsOf(r.host) == std::vector<WidgetRequest>{{"tap"}, {"tap"}}));
+    got = requestsOf(r.host);
+    CHECK((got == std::vector<WidgetRequest>{{"tap"}, {"tap"}}));
+    CHECK(got.size() == 2 && !got[0].background && !got[1].background);
     const std::string busy = "request refused (busy): a request is already in flight";
     CHECK((diagsOf(r.host, "request-blocked") == std::vector<std::string>{busy, busy}));
     {
@@ -2414,11 +2472,13 @@ TEST(sdk_request_tap_answer_and_busy) {
     c.engine.activationEvent(kTapOnButton, 1);
     const std::string asked = "err:tap2:WidgetRequestError:BUSY ok:tap:{\"result\":null}:true";
     CHECK_MSG(probeUntil(c.engine, tapOutcomes(), asked) == asked, c.engine.probe("log.join(' ')"));
-    CHECK((requestsOf(c.host) == std::vector<WidgetRequest>{{"tap"}}));
+    got = requestsOf(c.host);
+    CHECK((got == std::vector<WidgetRequest>{{"tap"}}));
+    CHECK(got.size() == 1 && !got[0].background);
 }
 
 /// Refused requests never reach the client: a message with `canQuery` only, from a timer (no-activation); with
-/// `backgroundQuery` the first goes out and the next within 5 s is RATE_LIMITED (a hidden widget's waits: the next test);
+/// `backgroundQuery` the first goes out, as `background`, and the next within 5 s is RATE_LIMITED (a hidden widget's waits: the next test);
 /// a plain copy and a message without flags never ask, even with a tap (the shim refuses; a forged call on the wire is
 /// the glue's `disabled`). Without onRequest the gate lets the request through and the delivery refuses it
 /// (`unsupported`): the tap is used, the gate frees, the next tap is refused the same way, not BUSY.
@@ -2446,7 +2506,9 @@ TEST(sdk_request_refusals) {
         b.engine.start();
         b.host.waitLoaded(20);
         CHECK_MSG(probeUntil(b.engine, "log.join()", "ok,RATE_LIMITED") == "ok,RATE_LIMITED", b.engine.probe("log.join()"));
-        CHECK((requestsOf(b.host) == std::vector<WidgetRequest>{{"bg"}}));
+        const std::vector<WidgetRequest> got = requestsOf(b.host);
+        CHECK((got == std::vector<WidgetRequest>{{"bg"}}));
+        CHECK(got.size() == 1 && got[0].background);
         CHECK((diagsOf(b.host, "request-blocked") == std::vector<std::string>{"request refused (rate-limited): background requests at most once per 5 s"}));
     }
     for (WidgetContext context : {messageContext(true, false, false, "private"), messageContext(true, false, true), WidgetContext{}}) {
@@ -2515,7 +2577,7 @@ TEST(sdk_request_failures_and_invalid_answers) {
 }
 
 /// Background requests: one when the widget appears on screen, then one per 5 s. A background request at boot goes
-/// out; after hide and show the next goes out at once; another at once is RATE_LIMITED. The client gets only the data.
+/// out; after hide and show the next goes out at once; another at once is RATE_LIMITED. The bot gets only the data.
 TEST(sdk_background_request_after_the_widget_appears) {
     SandboxConfig cfg = testConfig();
     cfg.context = messageContext(false, true, true, "private");
@@ -2544,7 +2606,7 @@ TEST(sdk_background_request_after_the_widget_appears) {
 }
 
 /// Telegram's clients create the host off screen: a background request at boot waits in the glue (no answer, nothing
-/// refused, nothing delivered) and goes to the client when the widget appears, as that appearance's; one on `activated`
+/// refused, nothing delivered) and goes to the client when the widget appears, as that appearance's (`background`); one on `activated`
 /// meanwhile is BUSY, the first being in flight. A widget terminated before it appears never sends its held request.
 TEST(sdk_background_request_off_screen_waits_for_the_widget) {
     SandboxConfig cfg = testConfig();
@@ -2562,7 +2624,9 @@ TEST(sdk_background_request_off_screen_waits_for_the_widget) {
     r.engine.setVisible(true);
     const std::string both = "activated:BUSY boot:r";
     CHECK_MSG(probeUntil(r.engine, "log.slice().sort().join(' ')", both) == both, r.engine.probe("log.join(' ')"));
-    CHECK((requestsOf(r.host) == std::vector<WidgetRequest>{{"boot"}}));
+    const std::vector<WidgetRequest> got = requestsOf(r.host);
+    CHECK((got == std::vector<WidgetRequest>{{"boot"}}));
+    CHECK(got.size() == 1 && got[0].background);
     CHECK((diagsOf(r.host, "request-blocked") == std::vector<std::string>{"request refused (busy): a request is already in flight"}));
 
     int calls = 0;

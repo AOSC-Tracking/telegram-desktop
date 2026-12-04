@@ -10,18 +10,17 @@
 #include <QtCore/QSize>
 #include <QtGui/QImage>
 
-namespace rtc {
-template <typename VideoFrameT>
-class VideoSinkInterface;
-} // namespace rtc
+struct AVFrame;
 
 namespace webrtc {
 class VideoFrame;
+template <typename VideoFrameT>
+class VideoSinkInterface;
 } // namespace webrtc
 
 namespace Webrtc {
 
-using SinkInterface = rtc::VideoSinkInterface<webrtc::VideoFrame>;
+using SinkInterface = webrtc::VideoSinkInterface<webrtc::VideoFrame>;
 
 struct FrameRequest {
 	QSize resize;
@@ -119,5 +118,10 @@ private:
 	crl::time _inactiveFrom = 0;
 	rpl::variable<VideoState> _state;
 };
+
+void PushFrame(
+	const std::shared_ptr<SinkInterface> &sink,
+	not_null<const AVFrame*> frame,
+	int rotation);
 
 } // namespace Webrtc

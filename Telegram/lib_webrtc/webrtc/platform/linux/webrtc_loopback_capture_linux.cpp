@@ -12,10 +12,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <mutex>
-#include <utility>
-#include <vector>
 
 namespace Webrtc::details {
 namespace {
@@ -53,8 +49,6 @@ struct FarEnd {
 
 std::atomic<int> LoopbackCaptureRefCount = 0;
 FarEnd LoopbackFarEnd;
-std::mutex LoopbackCaptureSamplesCallbackMutex;
-std::function<void(std::vector<uint8_t> &&)> LoopbackCaptureSamplesCallback;
 
 } // namespace
 
@@ -80,14 +74,12 @@ void LoopbackCapturePushFarEndLinux(
 		const QByteArray &samples,
 		int frequency,
 		int channels) {
-	if (frequency != kFarEndFrequency
-		|| channels != kFarEndChannels
-		|| samples.size()
-			!= kFarEndChannelFrameSize
-				* kFarEndChannels
-				* int(sizeof(std::int16_t))) {
-		return;
-	}
+	Expects(frequency == kFarEndFrequency);
+	Expects(channels == kFarEndChannels);
+	Expects(samples.size()
+		== kFarEndChannelFrameSize
+			* kFarEndChannels
+			* int(sizeof(std::int16_t)));
 
 	using State = FarEndFrameState;
 
@@ -104,33 +96,14 @@ void LoopbackCapturePushFarEndLinux(
 	LoopbackFarEnd.writeIndex.store(
 		(index + 1) % kFarEndFramesCount,
 		std::memory_order_relaxed);
-
-	auto callback = std::function<void(std::vector<uint8_t> &&)>();
-	{
-		const auto guard = std::lock_guard(LoopbackCaptureSamplesCallbackMutex);
-		callback = LoopbackCaptureSamplesCallback;
-	}
-	if (callback) {
-		auto copy = std::vector<uint8_t>(samples.size());
-		memcpy(copy.data(), samples.constData(), samples.size());
-		callback(std::move(copy));
-	}
-}
-
-void SetLoopbackCaptureSamplesCallbackLinux(
-		std::function<void(std::vector<uint8_t> &&samples)> callback) {
-	const auto guard = std::lock_guard(LoopbackCaptureSamplesCallbackMutex);
-	LoopbackCaptureSamplesCallback = std::move(callback);
 }
 
 std::optional<crl::time> LoopbackCaptureTakeFarEndLinux(
 		webrtc::AudioFrame &to,
 		crl::time nearEndWhen) {
-	if (to.sample_rate_hz_ != kFarEndFrequency
-		|| to.num_channels_ != kFarEndChannels
-		|| to.samples_per_channel_ != kFarEndChannelFrameSize) {
-		return std::nullopt;
-	}
+	Expects(to.sample_rate_hz_ == kFarEndFrequency);
+	Expects(to.num_channels_ == kFarEndChannels);
+	Expects(to.samples_per_channel_ == kFarEndChannelFrameSize);
 
 	using State = FarEndFrameState;
 

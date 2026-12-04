@@ -36,12 +36,43 @@ namespace twidget {
 /// (or `cornerLeft` in a right-to-left interface: a physical side) the width of the corner the time takes in it; with a
 /// caption everything is 0 (the time is in the caption's line). The widget sees it as `env(safe-area-inset-*)`, the
 /// `--tg-content-safe-area-*` variables and `TelegramWidget.contentSafeAreaInset`. Passed as given: the renderer core
-/// and the shim keep an inset of 0–64 and a corner of 0–200, anything else is 0.
+/// and the shim keep an inset of 0–64 and a corner of 0–200 in a bubble, and on a profile page any finite inset ≥ 0
+/// with the corners 0; anything else is 0.
 struct WidgetContentSafeArea {
     double top = 0, right = 0, bottom = 0, left = 0, cornerLeft = 0, cornerRight = 0;
     /// The TS `ContentSafeArea` shape; a value that is not finite is 0 (JSON has no NaN).
     Json json() const;
 };
+
+/// The device's edges over the widget, in CSS px (docs/sdk-v1.md §2.17): on a profile page the status bar and the cutout
+/// (`top`), the home indicator or the navigation bar (`bottom`), the sides in landscape. The widget sees it as
+/// `env(safe-area-inset-*)` (the sum with `WidgetContentSafeArea`), the `--tg-safe-area-inset-*` variables and
+/// `TelegramWidget.safeAreaInset`. Passed as given: the renderer core and the shim keep any finite value ≥ 0 on a page
+/// (NaN, infinite and negative are 0), and everything is 0 in a bubble.
+struct WidgetSafeArea {
+    double top = 0, right = 0, bottom = 0, left = 0;
+    /// The TS `SafeAreaInset` shape; a value that is not finite is 0 (JSON has no NaN).
+    Json json() const;
+};
+
+/// The geometry of each place, profile.json's `tables.surfaces` (checked by `profile-surface.test.ts`): a bubble is
+/// 50–600 high and its resize anchor moves it, a page is at least its viewport and at most `kPageMaxHeight` and never moves.
+namespace surface {
+/// The least height of either place, in CSS px.
+constexpr double kMinHeight = 50;
+/// A bubble's greatest height, in CSS px.
+constexpr double kMessageMaxHeight = 600;
+/// A profile page's greatest height, in CSS px. Provisional: the page ceiling waits for the clients' measurements.
+constexpr double kPageMaxHeight = 4000;
+/// Whether the widget's `setResizeAnchor` moves anything here: a bubble keeps the anchored edge, a page never moves.
+inline bool keepsResizeAnchor(WidgetSurface s) { return s == WidgetSurface::Message; }
+/// A profile page's viewport as the glue passes it on: finite, in 1…the page ceiling, two decimals; anything else, and
+/// every bubble, is 0 (no `--tg-viewport-height`).
+double checkViewportHeight(WidgetSurface s, double height);
+/// The height the client lays the widget out at: a bubble's content in [50, 600], a page's at least its viewport (and
+/// 50), at most the page ceiling.
+double height(WidgetSurface s, double content, double viewport);
+} // namespace surface
 
 /// The client's own `<button>` (docs/sdk-v1.md §2.4); every field optional, the template's defaults stand
 /// for the rest. Passed to the renderer as given: the renderer core keeps only values that match their
@@ -78,11 +109,13 @@ struct WidgetTheme {
     WidgetTextTokens text;
 };
 
-/// What a hosted widget's start carries beyond its `SandboxConfig` (remote_hosted.h, `SandboxEngine::startHosted`): the whole theme the engine process's renderer draws with (the config has only the scheme and the palette), the label its renderer shows over a stopped widget (WidgetHost's `stoppedLabel`), and whether the host asks for every validated batch (a harness's `onRenderOps` set before `start()`); without that ask it gets none.
+/// What a hosted widget's start carries beyond its `SandboxConfig` (remote_hosted.h, `SandboxEngine::startHosted`): the whole theme the engine process's renderer draws with (the config has only the scheme and the palette), the label its renderer shows over a stopped widget (WidgetHost's `stoppedLabel`), whether the host asks for every validated batch (a harness's `onRenderOps` set before `start()`; without that ask it gets none), and a profile page's viewport (host glue state, not the engine's config).
 struct SandboxHostedStart {
     WidgetTheme theme;
     std::string stoppedLabel = "Widget stopped";
     bool validatedOps = false;
+    /// The page's viewport as the host has it at `start()` (`WidgetHostOptions::viewportHeight` and any `setViewportHeight` before it, checked: 0 in a bubble): the served host's before the inputs kept for it and its start.
+    double viewportHeight = 0;
 };
 
 /// Mirrors `SandboxConfig` / `LIMIT_DEFAULTS` in src/shared/protocol.ts (docs/decisions.md, "Strict limits from the start").
@@ -114,6 +147,8 @@ struct SandboxConfig {
     std::string locale = std::string(sdk::DEFAULT_LOCALE);
     /// What the client draws over the widget at boot (docs/sdk-v1.md §2.17); later changes go through `contentSafeArea`.
     WidgetContentSafeArea contentSafeArea;
+    /// The device's edges over the widget at boot (docs/sdk-v1.md §2.17), 0 in a bubble whatever is passed; later changes go through `safeArea`.
+    WidgetSafeArea safeArea;
     /// Web Storage of this message as the client keeps it; an area over the quota drops the whole
     /// preload (diagnostic `storage-rejected`, the widget starts empty).
     WidgetStorage storage;
@@ -352,6 +387,10 @@ public:
     /// What the client draws over the widget changed (docs/sdk-v1.md §2.17): `TelegramWidget.contentSafeAreaInset` and
     /// `contentSafeAreaChanged` in one task; the shim checks the values. Before boot it only replaces the config's.
     void contentSafeArea(const WidgetContentSafeArea& area);
+    /// The device's edges over the widget changed (docs/sdk-v1.md §2.17): `TelegramWidget.safeAreaInset` and
+    /// `safeAreaChanged` in one task; the shim checks a page's values, and a bubble's widget gets four zeros, at boot too.
+    /// Before boot it only replaces the config's.
+    void safeArea(const WidgetSafeArea& area);
     /// The host knows whether the widget is on screen; the sandbox does not.
     void setVisible(bool visible);
     /// The renderer's primary press began / ended (pointerdown; pointerup or pointercancel), trusted input only, never the
@@ -368,6 +407,8 @@ public:
     void startHosted(SandboxHostedStart start, bool keepAtDeath = false);
     /// The chat's whole theme changed: for the engine process's renderer and the widget.
     void hostedTheme(const WidgetTheme& theme);
+    /// A profile page's viewport changed (`WidgetHost::setViewportHeight`, the number the host checked): for the engine process's glue, which resends it to its renderer.
+    void hostedViewportHeight(double height);
     /// An opaque message of the host's platform for the engine process's renderer, in order, while the route is open (a kept one too).
     void platform(std::string message);
     /// Hosted only, from any thread but one the dispatch thread waits for: hands the route over to `kept`, which must outlive the engine, in one step on the dispatch thread. False, with nothing changed, when the widget was never started, its renderer never announced itself (`onHostedRendererReady`), the route ended (the transport, a flood, an unanswered platform request, a reported death without `keepAtDeath`, `terminate` / `stop`, a counted `stop` that yielded to the transport's end included) or it was kept already. Else a live widget dies "terminated" through the delegate so far and the engine's side hears `stop("terminated")`, then `kept` is the delegate, every grant goes, the channel hears `kept()`, and from then on only the renderer's platform traffic is carried (`platform`, `onHostedMessage`, `onHostedRequest`; every other call of the engine's side has no effect) until the route ends: the engine's side's own death reports change nothing, and an end the host did not ask for reaches `kept` as `onHostedEnded`; the destructor ends it without that call.
@@ -443,6 +484,7 @@ private:
     void inProcessResize(const std::string& entriesJson);
     void inProcessTheme(const std::string& colorScheme, const std::map<std::string, std::string>& themeParams);
     void inProcessContentSafeArea(const WidgetContentSafeArea& area);
+    void inProcessSafeArea(const WidgetSafeArea& area);
     void inProcessSetData(const WidgetData& data);
     void inProcessSetVisible(bool visible);
     std::string inProcessProbe(const std::string& code);
@@ -459,6 +501,7 @@ private:
         void (SandboxEngine::*resize)(const std::string& entriesJson);
         void (SandboxEngine::*theme)(const std::string& colorScheme, const std::map<std::string, std::string>& themeParams);
         void (SandboxEngine::*contentSafeArea)(const WidgetContentSafeArea& area);
+        void (SandboxEngine::*safeArea)(const WidgetSafeArea& area);
         void (SandboxEngine::*setData)(const WidgetData& data);
         void (SandboxEngine::*setVisible)(bool visible);
         std::string (SandboxEngine::*probe)(const std::string& code);
@@ -480,8 +523,9 @@ private:
     void request(int64_t id, const std::string& data, bool wallet = false);
     /// A checked wallet call: the request gate (a press or the grant), then the delegate.
     void walletCall(int64_t id, const WalletCall& call);
-    /// A request the gate let through, to the delegate; its outcome frees the gate (`answerRequest`).
-    void deliverRequest(int64_t id, const std::string& data, bool wallet = false);
+    /// A request the gate let through, with its verdict's `background`, to the delegate; its outcome frees the gate
+    /// (`answerRequest`).
+    void deliverRequest(int64_t id, const WidgetRequest& request);
     /// The responder of request or wallet call `id`: once, from any thread, back to `answerRequest` on the engine thread.
     WidgetRequestResponder responder(int64_t id, bool wallet);
     /// A request's or wallet call's outcome back on the engine thread (nullopt: the client handles none): the gate frees

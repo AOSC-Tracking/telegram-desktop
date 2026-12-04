@@ -54,7 +54,8 @@ WidgetHost::WidgetHost(std::string html, WidgetTheme theme, double width, Widget
       hosting_{true, nullptr},
       validator_(nullptr, nullptr),
       engine_(SandboxEngine::hostedClient(html_, config_, std::move(hosted), std::move(intl), std::move(wait))),
-      viewportW_(width), viewportH_(300), viewportDpr_(options.devicePixelRatio) {}
+      viewportW_(width), viewportH_(300), viewportDpr_(options.devicePixelRatio),
+      pageViewport_(surface::checkViewportHeight(config_.context.surface, options.viewportHeight)) {}
 
 WidgetHost::~WidgetHost() {
     destroy();
@@ -75,8 +76,8 @@ void WidgetHost::start() {
         started_ = true;
         // On the client's dispatch thread before the engine's start below: what it kept (a death) comes now, nothing came before.
         if (engine_->isRemote()) engine_->setDelegate(this);
-        // The engine process loads its renderer and boots the widget; validated batches only for an observer set by now.
-        if (hosting_.hosted) return engine_->startHosted(SandboxHostedStart{widgetTheme_, stoppedLabel, bool(onRenderOps)}, keepsRenderer);
+        // The engine process loads its renderer and boots the widget; validated batches only for an observer set by now, the page's viewport as it is now.
+        if (hosting_.hosted) return engine_->startHosted(SandboxHostedStart{widgetTheme_, stoppedLabel, bool(onRenderOps), pageViewport_}, keepsRenderer);
         (this->*glue_->start)();
     });
 }
@@ -116,7 +117,29 @@ void WidgetHost::setContentSafeArea(const WidgetContentSafeArea& area) {
     });
 }
 
-// After a keep the client is the handle's: the owner's inputs find none (`start`, `setTheme` and `setContentSafeArea` stop at `destroyed_` on the host thread first).
+void WidgetHost::setSafeArea(const WidgetSafeArea& area) {
+    host([this, area] {
+        if (destroyed_ || rendererOnly_) return;
+        config_.safeArea = area;
+        if (glue_) (this->*glue_->deviceSafeArea)(area);
+        engine_->safeArea(area);
+    });
+}
+
+void WidgetHost::setViewportHeight(double height) {
+    host([this, height] {
+        if (destroyed_ || rendererOnly_) return;
+        pageViewport_ = surface::checkViewportHeight(config_.context.surface, height);
+        // A hosted widget's glue is the engine process's: `start` carries the number as it is then, a later change goes there as it comes.
+        if (hosting_.hosted) {
+            if (started_) engine_->hostedViewportHeight(pageViewport_);
+            return;
+        }
+        if (glue_) (this->*glue_->viewportHeight)();
+    });
+}
+
+// After a keep the client is the handle's: the owner's inputs find none (`start`, `setTheme` and the safe-area and viewport setters stop at `destroyed_` on the host thread first).
 void WidgetHost::setVisible(bool visible) {
     if (engine_) engine_->setVisible(visible);
 }

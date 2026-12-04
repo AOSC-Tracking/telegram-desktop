@@ -6,9 +6,11 @@
 //
 #include "webrtc/details/webrtc_openal_adm.h"
 
-#include "base/timer.h"
 #include "base/invoke_queued.h"
+#include "base/timer.h"
+#include "ffmpeg/ffmpeg_utility.h"
 #include "webrtc/webrtc_device_common.h"
+#include "webrtc/webrtc_environment.h"
 
 #include <crl/crl_semaphore.h>
 
@@ -16,6 +18,7 @@
 #undef slots
 #undef signals
 
+#include <api/environment/environment_factory.h>
 #include <rtc_base/logging.h>
 #include <rtc_base/thread.h>
 #include <QtCore/QPointer>
@@ -25,11 +28,12 @@
 #ifdef WEBRTC_WIN
 #include "webrtc/platform/win/webrtc_loopback_adm_win.h"
 #elif defined WEBRTC_LINUX
-#include "webrtc/platform/linux/webrtc_loopback_adm_linux.h"
+#include "webrtc/platform/linux/webrtc_loopback_capture_linux.h"
 #endif // WEBRTC_WIN || WEBRTC_LINUX
 
 #ifdef WEBRTC_LINUX
 #include <api/audio/audio_frame.h>
+#include <api/audio/builtin_audio_processing_builder.h>
 #include <modules/audio_processing/include/audio_processing.h>
 #include <modules/audio_processing/include/audio_frame_proxies.h>
 #endif // WEBRTC_LINUX
@@ -95,6 +99,39 @@ ALCSETTHREADCONTEXT alcSetThreadContext/* = nullptr*/;
 ALGETSOURCEI64VSOFT alGetSourcei64vSOFT/* = nullptr*/;
 ALCGETINTEGER64VSOFT alcGetInteger64vSOFT/* = nullptr*/;
 
+[[nodiscard]] bool ResolveExtensions() {
+	alcSetThreadContext = (ALCSETTHREADCONTEXT)alcGetProcAddress(
+		nullptr,
+		"alcSetThreadContext");
+	if (!alcSetThreadContext) {
+		return false;
+	}
+	alEventCallbackSOFT = (ALEVENTCALLBACKSOFT)alGetProcAddress(
+		"alEventCallbackSOFT");
+
+	alGetSourcei64vSOFT = (ALGETSOURCEI64VSOFT)alGetProcAddress(
+		"alGetSourcei64vSOFT");
+
+	alcGetInteger64vSOFT = (ALCGETINTEGER64VSOFT)alcGetProcAddress(
+		nullptr,
+		"alcGetInteger64vSOFT");
+
+#define RESOLVE_AL_ENUM(ENUM) k##ENUM = alGetEnumValue(#ENUM)
+#define RESOLVE_ALC_ENUM(ENUM) k##ENUM = alcGetEnumValue(nullptr, #ENUM)
+	RESOLVE_AL_ENUM(AL_EVENT_CALLBACK_FUNCTION_SOFT);
+	RESOLVE_AL_ENUM(AL_EVENT_CALLBACK_USER_PARAM_SOFT);
+	RESOLVE_AL_ENUM(AL_EVENT_TYPE_BUFFER_COMPLETED_SOFT);
+	RESOLVE_AL_ENUM(AL_EVENT_TYPE_SOURCE_STATE_CHANGED_SOFT);
+	RESOLVE_AL_ENUM(AL_EVENT_TYPE_DISCONNECTED_SOFT);
+	RESOLVE_AL_ENUM(AL_SAMPLE_OFFSET_CLOCK_SOFT);
+	RESOLVE_AL_ENUM(AL_SAMPLE_OFFSET_CLOCK_EXACT_SOFT);
+	RESOLVE_ALC_ENUM(ALC_DEVICE_LATENCY_SOFT);
+#undef RESOLVE_ALC_ENUM
+#undef RESOLVE_AL_ENUM
+
+	return true;
+}
+
 [[nodiscard]] bool Failed(ALCdevice *device) {
 	if (auto code = alcGetError(device); code != ALC_NO_ERROR) {
 		RTC_LOG(LS_ERROR)
@@ -109,6 +146,7 @@ ALCGETINTEGER64VSOFT alcGetInteger64vSOFT/* = nullptr*/;
 
 template <typename Callback>
 void EnumerateDevices(ALCenum specifier, Callback &&callback) {
+	auto lock = QMutexLocker(OpenALDeviceListMutex());
 	auto devices = alcGetString(nullptr, specifier);
 	Assert(devices != nullptr);
 	while (*devices != 0) {
@@ -184,13 +222,11 @@ void SetStringToArray(const std::string &string, char *array, int size) {
 
 #ifdef WEBRTC_LINUX
 [[nodiscard]] auto CreateLoopbackAudioProcessing()
--> rtc::scoped_refptr<webrtc::AudioProcessing> {
-	auto result = webrtc::AudioProcessingBuilder().Create();
+-> webrtc::scoped_refptr<webrtc::AudioProcessing> {
 	auto config = webrtc::AudioProcessing::Config();
 	config.echo_canceller.enabled = true;
-	config.echo_canceller.mobile_mode = true;
-	result->ApplyConfig(config);
-	return result;
+	return webrtc::BuiltinAudioProcessingBuilder(config).Build(
+		webrtc::CreateEnvironment());
 }
 #endif // WEBRTC_LINUX
 
@@ -226,10 +262,13 @@ struct AudioDeviceOpenAL::Data {
 	bool recording = false;
 
 	QByteArray playoutSamples;
+	QByteArray resampledSamples;
+	FFmpeg::SwresamplePointer resampler;
 	ALuint source = 0;
 	int queuedBuffersCount = 0;
 	std::array<ALuint, kBuffersFullCount> buffers = { { 0 } };
 	std::array<bool, kBuffersFullCount> queuedBuffers = { { false } };
+	std::array<int, kBuffersFullCount> bufferSamples = { { 0 } };
 	int64_t exactDeviceTimeCounter = 0;
 	int64_t lastExactDeviceTime = 0;
 	crl::time lastExactDeviceTimeWhen = 0;
@@ -262,7 +301,7 @@ std::invoke_result_t<Callback> AudioDeviceOpenAL::sync(Callback &&callback) {
 
 AudioDeviceOpenAL::AudioDeviceOpenAL(
 	webrtc::TaskQueueFactory *taskQueueFactory)
-: _audioDeviceBuffer(taskQueueFactory)
+: _audioDeviceBuffer(webrtc::CreateEnvironment(taskQueueFactory))
 , _deviceResolvedIds(std::make_shared<DeviceResolvedIds>()) {
 	_audioDeviceBuffer.SetRecordingSampleRate(kRecordingFrequency);
 	_audioDeviceBuffer.SetRecordingChannels(_recordingChannels);
@@ -284,21 +323,6 @@ Fn<void(DeviceResolvedId)> AudioDeviceOpenAL::setDeviceIdCallback() {
 	};
 }
 
-void AudioDeviceOpenAL::setLoopbackCaptureDeviceId(QString id) {
-	_loopbackOnly = true;
-	_loopbackCaptureDeviceIds.clear();
-	_loopbackCaptureDeviceIds.push_back(std::move(id));
-	_loopbackCaptureDeviceIndex = 0;
-	_rotateLoopbackCaptureDevice = false;
-}
-
-void AudioDeviceOpenAL::setLoopbackCaptureDeviceIds(std::vector<QString> ids) {
-	_loopbackOnly = true;
-	_loopbackCaptureDeviceIds = std::move(ids);
-	_loopbackCaptureDeviceIndex = 0;
-	_rotateLoopbackCaptureDevice = false;
-}
-
 int32_t AudioDeviceOpenAL::ActiveAudioLayer(AudioLayer *audioLayer) const {
 	*audioLayer = kPlatformDefaultAudio;
 	return 0;
@@ -313,36 +337,10 @@ int32_t AudioDeviceOpenAL::Init() {
 	if (_initialized) {
 		return 0;
 	}
-	alcSetThreadContext = (ALCSETTHREADCONTEXT)alcGetProcAddress(
-		nullptr,
-		"alcSetThreadContext");
-	if (!alcSetThreadContext) {
+	static const auto resolved = ResolveExtensions();
+	if (!resolved) {
 		return -1;
 	}
-	alEventCallbackSOFT = (ALEVENTCALLBACKSOFT)alGetProcAddress(
-		"alEventCallbackSOFT");
-
-	alGetSourcei64vSOFT = (ALGETSOURCEI64VSOFT)alGetProcAddress(
-		"alGetSourcei64vSOFT");
-
-	alcGetInteger64vSOFT = (ALCGETINTEGER64VSOFT)alcGetProcAddress(
-		nullptr,
-		"alcGetInteger64vSOFT");
-
-#define RESOLVE_AL_ENUM(ENUM) k##ENUM = alGetEnumValue(#ENUM)
-#define RESOLVE_ALC_ENUM(ENUM) k##ENUM = alcGetEnumValue(nullptr, #ENUM)
-	RESOLVE_AL_ENUM(AL_EVENT_CALLBACK_FUNCTION_SOFT);
-	RESOLVE_AL_ENUM(AL_EVENT_CALLBACK_FUNCTION_SOFT);
-	RESOLVE_AL_ENUM(AL_EVENT_CALLBACK_USER_PARAM_SOFT);
-	RESOLVE_AL_ENUM(AL_EVENT_TYPE_BUFFER_COMPLETED_SOFT);
-	RESOLVE_AL_ENUM(AL_EVENT_TYPE_SOURCE_STATE_CHANGED_SOFT);
-	RESOLVE_AL_ENUM(AL_EVENT_TYPE_DISCONNECTED_SOFT);
-	RESOLVE_AL_ENUM(AL_SAMPLE_OFFSET_CLOCK_SOFT);
-	RESOLVE_AL_ENUM(AL_SAMPLE_OFFSET_CLOCK_EXACT_SOFT);
-	RESOLVE_ALC_ENUM(ALC_DEVICE_LATENCY_SOFT);
-#undef RESOLVE_ALC_ENUM
-#undef RESOLVE_AL_ENUM
-
 	_initialized = true;
 	return 0;
 }
@@ -503,24 +501,15 @@ int32_t AudioDeviceOpenAL::MinMicrophoneVolume(uint32_t *minVolume) const {
 }
 
 int16_t AudioDeviceOpenAL::PlayoutDevices() {
-	if (_loopbackOnly) {
-		return 0;
-	}
 	return DevicesCount(ALC_ALL_DEVICES_SPECIFIER);
 }
 
 int32_t AudioDeviceOpenAL::SetPlayoutDevice(uint16_t index) {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	// We should've receive the id through setDeviceIdCallback by now.
 	return restartPlayout();
 }
 
 int32_t AudioDeviceOpenAL::SetPlayoutDevice(WindowsDeviceType /*device*/) {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	// We should've receive the id through setDeviceIdCallback by now.
 	return restartPlayout();
 }
@@ -529,9 +518,6 @@ int32_t AudioDeviceOpenAL::PlayoutDeviceName(
 		uint16_t index,
 		char name[webrtc::kAdmMaxDeviceNameSize],
 		char guid[webrtc::kAdmMaxGuidSize]) {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	return DeviceName(ALC_ALL_DEVICES_SPECIFIER, index, name, guid);
 }
 
@@ -570,9 +556,6 @@ int32_t AudioDeviceOpenAL::RecordingIsAvailable(bool *available) {
 }
 
 int32_t AudioDeviceOpenAL::InitPlayout() {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	if (!_initialized) {
 		return -1;
 	} else if (_playoutInitialized) {
@@ -592,16 +575,8 @@ void AudioDeviceOpenAL::openRecordingDevice() {
 	const auto id = _deviceResolvedIds->capture;
 	lock.unlock();
 
-	const auto utf = _loopbackOnly
-		? ((_loopbackCaptureDeviceIds.empty()
-			|| _loopbackCaptureDeviceIndex < 0
-			|| _loopbackCaptureDeviceIndex
-				>= int(_loopbackCaptureDeviceIds.size()))
-			? std::string()
-			: _loopbackCaptureDeviceIds[_loopbackCaptureDeviceIndex].toStdString())
-		: (id.isDefault() ? std::string() : id.value.toStdString());
-	_recordingLoopback = _loopbackOnly
-		|| (!utf.empty() && LooksLikeLoopbackDeviceId(utf));
+	const auto utf = id.isDefault() ? std::string() : id.value.toStdString();
+	_recordingLoopback = !utf.empty() && LooksLikeLoopbackDeviceId(utf);
 	_recordingChannels = kRecordingChannelsMono;
 	if (_recordingLoopback) {
 		_recordingDevice = alcCaptureOpenDevice(
@@ -627,12 +602,6 @@ void AudioDeviceOpenAL::openRecordingDevice() {
 			<< "'";
 		_recordingFailed = true;
 		return;
-	}
-	if (_loopbackOnly) {
-		RTC_LOG(LS_WARNING)
-			<< "OpenAL Loopback Capture Device selected: '"
-			<< utf
-			<< "'";
 	}
 	_audioDeviceBuffer.SetRecordingChannels(_recordingChannels);
 #ifdef WEBRTC_LINUX
@@ -698,6 +667,9 @@ void AudioDeviceOpenAL::openPlayoutDevice() {
 		closePlayoutDevice();
 		return;
 	}
+	auto frequency = ALCint(0);
+	alcGetIntegerv(_playoutDevice, ALC_FREQUENCY, 1, &frequency);
+	_playoutFrequency = (frequency > 0) ? frequency : kPlayoutFrequency;
 	sync([&] {
 		alcSetThreadContext(_playoutContext);
 		if (alEventCallbackSOFT) {
@@ -753,7 +725,7 @@ void AudioDeviceOpenAL::ensureThreadStarted() {
 	if (_data) {
 		return;
 	}
-	_thread = rtc::Thread::Current();
+	_thread = webrtc::Thread::Current();
 	if (_thread && !_thread->IsOwned()) {
 		_thread->UnwrapCurrent();
 		_thread = nullptr;
@@ -789,9 +761,6 @@ bool AudioDeviceOpenAL::processRecordedPart(bool firstInCycle) {
 		if (firstInCycle) {
 			++_data->emptyRecordingData;
 			if (_data->emptyRecordingData == kRestartAfterEmptyData) {
-				if (_loopbackOnly) {
-					_rotateLoopbackCaptureDevice = true;
-				}
 				restartRecordingQueued();
 			}
 		}
@@ -821,10 +790,10 @@ bool AudioDeviceOpenAL::processRecordedPart(bool firstInCycle) {
 	}
 #ifdef WEBRTC_LINUX
 	if (_recordingLoopback
-		&& _recordingChannels == kRecordingChannelsStereo
-		&& _loopbackAudioProcessing
-		&& _loopbackCapturedFrame
-		&& _loopbackRenderedFrame) {
+		&& _recordingChannels == kRecordingChannelsStereo) {
+		Assert(_loopbackAudioProcessing != nullptr);
+		Assert(_loopbackCapturedFrame != nullptr);
+		Assert(_loopbackRenderedFrame != nullptr);
 		const auto delay = LoopbackCaptureTakeFarEndLinux(
 			*_loopbackRenderedFrame,
 			crl::now() - _recordingLatency);
@@ -954,8 +923,13 @@ crl::time AudioDeviceOpenAL::countExactQueuedMsForLatency(
 		sampleOffset = (AL_INT64_TYPE(offset) << 32);
 	}
 
-	const auto queuedSamples = (AL_INT64_TYPE(
-		_data->queuedBuffersCount * kPlayoutPart) << 32);
+	auto queuedSamplesCount = AL_INT64_TYPE(0);
+	for (auto i = 0; i != kBuffersFullCount; ++i) {
+		if (_data->queuedBuffers[i]) {
+			queuedSamplesCount += _data->bufferSamples[i];
+		}
+	}
+	const auto queuedSamples = (queuedSamplesCount << 32);
 	const auto processedInOpenAL = playing ? sampleOffset : queuedSamples;
 	const auto secondsQueuedInDevice = std::max(
 		clockTime - exactDeviceTime,
@@ -963,7 +937,7 @@ crl::time AudioDeviceOpenAL::countExactQueuedMsForLatency(
 	) / 1'000'000'000.;
 	const auto secondsQueuedInOpenAL
 		= (double((queuedSamples - processedInOpenAL) >> (32 - 10))
-			/ double(kPlayoutFrequency * (1 << 10)));
+			/ double(_playoutFrequency * (1 << 10)));
 
 	const auto queuedTotal = crl::time(base::SafeRound(
 		(secondsQueuedInDevice + secondsQueuedInOpenAL) * 1'000));
@@ -1003,16 +977,6 @@ void AudioDeviceOpenAL::processPlayoutData() {
 		_playoutLatency = countExactQueuedMsForLatency(now, wasPlaying);
 		//RTC_LOG(LS_ERROR) << "PLAYOUT LATENCY: " << _playoutLatency << "ms";
 
-		const auto i = ranges::find(_data->queuedBuffers, false);
-		Assert(i != end(_data->queuedBuffers));
-		const auto index = int(i - begin(_data->queuedBuffers));
-		alBufferData(
-			_data->buffers[index],
-			(_playoutChannels == 2) ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16,
-			_data->playoutSamples.data(),
-			_data->playoutSamples.size(),
-			kPlayoutFrequency);
-
 #ifdef WEBRTC_WIN
 		if (IsLoopbackCaptureActive() && _playoutChannels == 2) {
 			LoopbackCapturePushFarEnd(
@@ -1031,6 +995,49 @@ void AudioDeviceOpenAL::processPlayoutData() {
 		}
 #endif // WEBRTC_WIN || WEBRTC_LINUX
 
+		const auto frameSize = int(sizeof(int16_t)) * _playoutChannels;
+		auto samples = _data->playoutSamples.constData();
+		auto samplesCount = int(kPlayoutPart);
+		if (const auto resampler = _data->resampler.get()) {
+			const auto maxSamples = int(av_rescale_rnd(
+				swr_get_delay(resampler, kPlayoutFrequency) + kPlayoutPart,
+				_playoutFrequency,
+				kPlayoutFrequency,
+				AV_ROUND_UP));
+			if (_data->resampledSamples.size() < maxSamples * frameSize) {
+				_data->resampledSamples.resize(maxSamples * frameSize);
+			}
+			auto src = reinterpret_cast<const uint8_t*>(samples);
+			auto dst = reinterpret_cast<uint8_t*>(
+				_data->resampledSamples.data());
+			samplesCount = swr_convert(
+				resampler,
+				&dst,
+				maxSamples,
+				&src,
+				int(kPlayoutPart));
+			if (samplesCount < 0) {
+				RTC_LOG(LS_ERROR) << "OpenAL Playout resampling failed.";
+				_playoutFailed = true;
+				return;
+			}
+			samples = _data->resampledSamples.constData();
+		}
+		if (!samplesCount) {
+			continue;
+		}
+
+		const auto i = ranges::find(_data->queuedBuffers, false);
+		Assert(i != end(_data->queuedBuffers));
+		const auto index = int(i - begin(_data->queuedBuffers));
+		alBufferData(
+			_data->buffers[index],
+			(_playoutChannels == 2) ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16,
+			samples,
+			samplesCount * frameSize,
+			_playoutFrequency);
+
+		_data->bufferSamples[index] = samplesCount;
 		_data->queuedBuffers[index] = true;
 		++_data->queuedBuffersCount;
 		if (wasPlaying) {
@@ -1174,6 +1181,22 @@ void AudioDeviceOpenAL::startPlayingOnThread() {
 				* _playoutChannels;
 
 			_data->playoutSamples = QByteArray(bufferSize, 0);
+			_data->resampler = nullptr;
+			if (_playoutFrequency != kPlayoutFrequency) {
+				auto layout = (_playoutChannels == 2)
+					? AVChannelLayout(AV_CHANNEL_LAYOUT_STEREO)
+					: AVChannelLayout(AV_CHANNEL_LAYOUT_MONO);
+				_data->resampler = FFmpeg::MakeSwresamplePointer(
+					&layout,
+					AV_SAMPLE_FMT_S16,
+					kPlayoutFrequency,
+					&layout,
+					AV_SAMPLE_FMT_S16,
+					_playoutFrequency);
+				if (!_data->resampler) {
+					_playoutFrequency = kPlayoutFrequency;
+				}
+			}
 			//for (auto i = 0; i != kBuffersKeepReadyCount; ++i) {
 			//	alBufferData(
 			//		_data->buffers[i],
@@ -1247,7 +1270,7 @@ void AudioDeviceOpenAL::restartRecordingQueued() {
 	Expects(_data != nullptr);
 
 	if (!_thread) {
-		// We support auto-restarting only when started from rtc::Thread.
+		// We support auto-restarting only when started from webrtc::Thread.
 		return;
 	}
 	const auto weak = QPointer<QObject>(&_data->context);
@@ -1267,16 +1290,6 @@ int AudioDeviceOpenAL::restartRecording() {
 	}
 	stopCaptureOnThread();
 	closeRecordingDevice();
-	if (_loopbackOnly
-		&& _rotateLoopbackCaptureDevice
-		&& _loopbackCaptureDeviceIds.size() > 1) {
-		_loopbackCaptureDeviceIndex = (_loopbackCaptureDeviceIndex + 1)
-			% int(_loopbackCaptureDeviceIds.size());
-		RTC_LOG(LS_WARNING)
-			<< "OpenAL Loopback Capture Device switched to index "
-			<< _loopbackCaptureDeviceIndex;
-	}
-	_rotateLoopbackCaptureDevice = false;
 
 	_recordingFailed = false;
 	openRecordingDevice();
@@ -1288,7 +1301,7 @@ void AudioDeviceOpenAL::restartPlayoutQueued() {
 	Expects(_data != nullptr);
 
 	if (!_thread) {
-		// We support auto-restarting only when started from rtc::Thread.
+		// We support auto-restarting only when started from webrtc::Thread.
 		return;
 	}
 	const auto weak = QPointer<QObject>(&_data->context);
@@ -1353,13 +1366,10 @@ bool AudioDeviceOpenAL::Recording() const {
 }
 
 bool AudioDeviceOpenAL::PlayoutIsInitialized() const {
-	return _loopbackOnly ? false : _playoutInitialized;
+	return _playoutInitialized;
 }
 
 int32_t AudioDeviceOpenAL::StartPlayout() {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	if (!_playoutInitialized) {
 		return -1;
 	} else if (Playing()) {
@@ -1377,9 +1387,6 @@ int32_t AudioDeviceOpenAL::StartPlayout() {
 }
 
 int32_t AudioDeviceOpenAL::StopPlayout() {
-	if (_loopbackOnly) {
-		return -1;
-	}
 	if (_data) {
 		stopPlayingOnThread();
 		_audioDeviceBuffer.StopPlayout();
@@ -1426,7 +1433,7 @@ int32_t AudioDeviceOpenAL::EnableBuiltInNS(bool enable) {
 }
 
 bool AudioDeviceOpenAL::Playing() const {
-	return !_loopbackOnly && _data && _data->playing;
+	return _data && _data->playing;
 }
 
 } // namespace Webrtc::details

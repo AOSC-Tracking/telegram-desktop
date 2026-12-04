@@ -72,7 +72,7 @@ pthreads and `m`; on Windows `bcrypt` (CSPRNG) and `_beginthreadex`.
 ```bash
 corepack pnpm build:desktop                       # bundles → packages/desktop/WidgetJS, fixture → packages/desktop/tests/fixtures
 cd packages/desktop && cmake -S . -B build -G Ninja -DTW_NOVA_ROOT=<a nova-safe checkout> && cmake --build build
-./build/twidget-tests                             # 249 tests (engine, limits, validator, JSThread, CpuBudget, SDK and gesture fixtures, SDK v1, JSON, the remote engine, its byte stream and the hosted mode); `./build/twidget-tests remote_` runs the remote engine's 126, `remote_stream_` the byte stream's 63 and `hosted_` the hosted mode's 55 of them
+./build/twidget-tests                             # 250 tests (engine, limits, validator, JSThread, CpuBudget, SDK and gesture fixtures, SDK v1, JSON, the remote engine, its byte stream and the hosted mode); `./build/twidget-tests remote_` runs the remote engine's 126, `remote_stream_` the byte stream's 63 and `hosted_` the hosted mode's 55 of them
 ./build/twidget-host-only                         # built from the host's side alone ("The host's side alone" below): prints `host-only: hosted=1 dead=the widget engine process ended kept=0` and exits 0
 ./build/twidget-run ../corpus/compat/tabs.html --wait-ms 500 [--verbose] [--ops] [--probe 'document.title']
 ./build/twidget-run w.html --theme dark --theme-params '{"bg_color":"#212121"}' --locale ru --storage '{"local":{"n":"1"}}' \
@@ -82,15 +82,15 @@ cd packages/desktop && cmake -S . -B build -G Ninja -DTW_NOVA_ROOT=<a nova-safe 
 ./build/twidget-run --corpus ../../corpus/compat     # loaded, alive, no uncaught errors; also generated/with-profile, generated/without-profile
 ./build/twidget-run --attacks                     # 133 files: nothing but data:/#fragment may reach the validated ops
 cmake -S . -B build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DTW_NOVA_ROOT=<a nova-safe checkout> && cmake --build build-debug
-TW_ENGINE_LOOPBACK=1 ./build-debug/twidget-tests   # the same 249 with every engine SandboxEngine::make builds behind the in-process loopback (the last lines count them)
+TW_ENGINE_LOOPBACK=1 ./build-debug/twidget-tests   # the same 250 with every engine SandboxEngine::make builds behind the in-process loopback (the last lines count them)
 TW_ENGINE_LOOPBACK=1 ./build-debug/twidget-run --attacks   # 133 attacks, 0 leaks, "133 through a client-mode engine"; NDEBUG (the default RelWithDebInfo) compiles the switch out
-TW_ENGINE_STREAM=1 ./build-debug/twidget-tests     # the same 249 with every engine SandboxEngine::make builds over the byte stream (below), in any build type; fails unless every fixture engine went over it
+TW_ENGINE_STREAM=1 ./build-debug/twidget-tests     # the same 250 with every engine SandboxEngine::make builds over the byte stream (below), in any build type; fails unless every fixture engine went over it
 TW_ENGINE_STREAM=1 ./build-debug/twidget-run --attacks     # 133 attacks, 0 leaks, "133 of them over the stream"; a stream that ends before the run's own stop fails the run
-TW_ENGINE_STREAM=1 TW_ENGINE_END=rust ./build-rust/twidget-tests   # the same with every engine stream (the switch's and the stream tests' own) served by the engine end in Rust (../rust, crates/engine_ffi), in a build configured with -DTW_RUST_ENGINE_END=ON (cargo builds it, and Nova comes from it: the build's one Nova, from the nova-safe beside widget-sandbox that ../rust depends on, which TW_NOVA_ROOT may name and no other; TW_NOVA_LIBRARY is refused); 2026-11-21 (Windows x64 RelWithDebInfo, widget-sandbox 3be502c, nova-safe c6d4896): 247 tests, 14963 checks, 0 failures, 128 of 128 fixture engines over the stream (155 channels on 8 streams), each test's result and every count the C++ end's in the same build; TW_ENGINE_END=rust alone, the stream tests' own ends in Rust: 247 tests, 14961 checks, 0 failures; a Win32 build (-A Win32, the Rust end for i686-win7-windows-msvc) gives the same 247 tests and 14963 checks on either end; --attacks (x64 and Win32) and --corpus (x64) give the C++ end's rows
-TW_ENGINE_HOSTED=loopback ./build/twidget-tests    # the same 249 with every fixture WidgetHost hosted (below): its engine, validator and glue behind a SandboxHostedLoopbackChannel, its renderer here; any build type; fails unless every fixture widget went hosted
+TW_ENGINE_STREAM=1 TW_ENGINE_END=rust ./build-rust/twidget-tests   # the same with every engine stream (the switch's and the stream tests' own) served by the engine end in Rust (../rust, crates/engine_ffi), in a build configured with -DTW_RUST_ENGINE_END=ON (cargo builds it, and Nova comes from it: the build's one Nova, from the nova-safe beside widget-sandbox that ../rust depends on, which TW_NOVA_ROOT may name and no other; TW_NOVA_LIBRARY is refused); 2026-11-21 (Windows x64 RelWithDebInfo, widget-sandbox 3be502c, nova-safe c6d4896): 247 tests, 14963 checks, 0 failures, 128 of 128 fixture engines over the stream (155 channels on 8 streams), each test's result and every count the C++ end's in the same build; TW_ENGINE_END=rust alone, the stream tests' own ends in Rust: 247 tests, 14961 checks, 0 failures; a Win32 build (-A Win32, the Rust end for i686-win7-windows-msvc) gives the same 247 tests and 14963 checks on either end; --attacks (x64 and Win32) and --corpus (x64) give the C++ end's rows; 2026-11-24 (Windows x64 RelWithDebInfo, with the bot's profile page followed in ../rust, nova-safe a0d05ea): 249 tests, 15354 checks, 0 failures on either end, 128 of 128 fixture engines over the stream (157 channels on 8 streams), each test's result the C++ end's
+TW_ENGINE_HOSTED=loopback ./build/twidget-tests    # the same 250 with every fixture WidgetHost hosted (below): its engine, validator and glue behind a SandboxHostedLoopbackChannel, its renderer here; any build type; fails unless every fixture widget went hosted
 TW_ENGINE_HOSTED=stream ./build/twidget-tests      # the same over a hosting stream per widget; also fails when a kind that stays in the engine process crossed one
 TW_ENGINE_HOSTED=stream ./build/twidget-run --attacks      # 133 attacks, 0 leaks in the validated ops the run asked for, "133 hosted over the stream"; =loopback too, and --corpus ../../corpus/compat with either
-TW_ENGINE_HOSTED=stream TW_ENGINE_END=rust ./build-rust/twidget-tests   # the same with every hosting stream (the switch's and the hosted stream tests' own) served by the end in Rust: the widgets' engines, validators and glue in ../rust's twidget_host (twidget_engine_serve_hosting), their C++ renderers behind its C renderer factory (harness/engine_end.cpp); 2026-11-21 (Windows x64 RelWithDebInfo, widget-sandbox 3be502c, nova-safe c6d4896): 247 tests, 14964 checks, 0 failures, 19 of 19 fixture widgets over the stream, the C++ end's frame tallies but for those timing decides (Stats, Rendered, ProbeAnswer), which differ by one between runs of either end; a renderer's answer times (SandboxHostedAnswers) and a route's own claim and decided view are the host's end's alone, so the 17 `remote_stream_hosted_answers_` tests run on the scripted engine end whichever end is asked for; twidget-run --attacks and --corpus give the C++ end's rows
+TW_ENGINE_HOSTED=stream TW_ENGINE_END=rust ./build-rust/twidget-tests   # the same with every hosting stream (the switch's and the hosted stream tests' own) served by the end in Rust: the widgets' engines, validators and glue in ../rust's twidget_host (twidget_engine_serve_hosting), their C++ renderers behind its C renderer factory (harness/engine_end.cpp); 2026-11-21 (Windows x64 RelWithDebInfo, widget-sandbox 3be502c, nova-safe c6d4896): 247 tests, 14964 checks, 0 failures, 19 of 19 fixture widgets over the stream, the C++ end's frame tallies but for those timing decides (Stats, Rendered, ProbeAnswer), which differ by one between runs of either end; a renderer's answer times (SandboxHostedAnswers) and a route's own claim and decided view are the host's end's alone, so the 17 `remote_stream_hosted_answers_` tests run on the scripted engine end whichever end is asked for; twidget-run --attacks and --corpus give the C++ end's rows; 2026-11-24 (Windows x64 RelWithDebInfo, with the bot's profile page followed in ../rust, nova-safe a0d05ea): 249 tests, 15353 checks, 0 failures on either end, 21 of 21 fixture widgets over the stream (DeviceSafeArea 3 and HostedViewportHeight 1 among their frames), each test's result the C++ end's and its frame tallies but for Stats and Rendered
 ```
 
 On Windows (MSVC, Git Bash) the same suites build and run from `packages/desktop` as checked out with
@@ -416,7 +416,9 @@ What it is on this platform:
   `onRequest(request, respond)` gets a checked request (`data` 1–64 bytes; only
   with `canQuery`; one press unlocks one privileged call, without a press only
   with `backgroundQuery`, while visible: one when the widget appears on screen,
-  then one per 5 s; one in flight): send it like a callback button's press and
+  then one per 5 s; one in flight): send it like a callback button's press (one
+  with `request.background`, no press, sent after `onRequest` returns: only
+  while the widget is on screen, held until then) and
   call `respond` once, from any thread, with a `WidgetRequestOutcome` (the
   server's answer, `result`: text of at most 1024 bytes without NUL; or a
   `Timeout` / `RateLimited` / `Failed` failure); later calls and calls after
@@ -579,11 +581,13 @@ a lost stream is told to the clients by the host's end itself.
 | 19 | `QueryAnswer` | id | str json, bool hasBinary, str binary ("" unless hasBinary) | what the sink's `remoteQuery` returned |
 | 20 | `IntlAnswer` | id | str text | what the sink's `remoteIntl` returned |
 | 21 | `Close` | id | none | `close` |
+| 22 | `DeviceSafeArea` | id | str area (`encodeDeviceSafeArea`) | `safeArea` |
 | 32 | `HostingOpening` | 0 | i64 version, str build, str sandboxBundle, str validatorBundle, str rendererStamp | `SandboxRemoteHostEnd::startHosting` |
 | 33 | `HostedStart` | id | str html, str config (`encodeConfig`), str hosted (`encodeHostedStart`) | `startHosted` |
 | 34 | `HostedTheme` | id | str theme (`encodeTheme`) | `hostedTheme` |
 | 35 | `Platform` | id | str message | `platform` |
 | 36 | `PlatformAnswer` | id | str answer | what the sink's `remotePlatformRequest` returned |
+| 37 | `HostedViewportHeight` | id | f64 height | `hostedViewportHeight` |
 
 | # | Engine to host | Runtime | Fields | Sink call |
 | --- | --- | --- | --- | --- |
@@ -618,9 +622,19 @@ a lost stream is told to the clients by the host's end itself.
 | 100 | `Rendered` | id | none | `remoteRendered` |
 | 101 | `Nodes` | id | i64 nodes | `remoteNodes` |
 
-Kinds 32 to 36 and 96 to 101 belong to a hosting stream, one `startHosting`
+Kinds 32 to 37 and 96 to 101 belong to a hosting stream, one `startHosting`
 opened with `HostingOpening`: the opening decides what every `Open` of the
 stream is, an engine after `Opening`, a hosted widget after `HostingOpening`.
+
+A bot's profile page has two inputs of its own. `DeviceSafeArea` carries the
+device's edges (`WidgetHost::setSafeArea`, the layer under the content's) on
+either stream, as `SafeArea` carries the content's: `encodeDeviceSafeArea`'s
+object of `top`, `right`, `bottom` and `left`, read as the content's form is,
+so a form that is not an object does not decode and a side that is not a
+finite number is 0. `HostedViewportHeight` carries a page's viewport
+(`WidgetHost::setViewportHeight`, the number the host checked) to the engine
+process's glue, which only a hosted widget has there, so only a hosting stream
+takes it; the engine's own inner size stays `Viewport`'s three numbers.
 
 Both ends read exactly. A frame is malformed when its size is below 5 or past
 its bound, the stream ends inside it, its kind is unknown or the other
@@ -887,7 +901,9 @@ mode, the one its opening names.
   renderer factory, the scheme and the width the host would have built its
   renderer with. `isHosted()` says which mode a host is in.
 - What an embedder uses stays as it is: `start`, `setTheme` (the whole theme
-  crosses), `setVisible`, `setData`, `setContentSafeArea`, `probe`, `destroy`,
+  crosses), `setVisible`, `setData`, `setContentSafeArea`, `setSafeArea`,
+  `setViewportHeight` (a page's: the hosted start carries the latest, each
+  later one crosses), `probe`, `destroy`,
   the observers, `stoppedLabel` (it travels in the hosted start), the
   diagnostics, the waits, `onHostThread`, `remoteBacklog`. New: `sendPlatform`
   (an opaque message for the engine process's renderer, in order with the
@@ -982,8 +998,9 @@ twidget::SandboxRemoteEngineEnd::serveHosting(stream, "build-1", lockDown,
 ### What crosses and what stays inside
 
 - Host to engine on a hosting stream: `HostingOpening`, `Open`, `HostedStart`,
-  `HostedTheme`, `Platform`, `PlatformAnswer`, and as for an engine `SafeArea`,
-  `Data`, `Visible`, `Stop`, `Answer`, `Probe`, `IntlAnswer`, `Close`.
+  `HostedTheme`, `Platform`, `PlatformAnswer`, `HostedViewportHeight`, and as
+  for an engine `SafeArea`, `DeviceSafeArea`, `Data`, `Visible`, `Stop`,
+  `Answer`, `Probe`, `IntlAnswer`, `Close`.
 - Engine to host: `Ready` or `Refused`, `PlatformMessage`, `PlatformRequest`,
   `ValidatedOps`, `RendererReady`, `Rendered`, `Nodes`, and as for an engine
   `Intl` (the host's `IntlProvider` still formats), `Log`, `Diag`, `Bridge`,

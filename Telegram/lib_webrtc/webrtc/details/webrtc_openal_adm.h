@@ -16,17 +16,13 @@
 #include <al.h>
 #include <alc.h>
 #include <atomic>
-#include <vector>
 
 #include <QtCore/QMutex>
-
-namespace rtc {
-class Thread;
-} // namespace rtc
 
 namespace webrtc {
 class AudioFrame;
 class AudioProcessing;
+class Thread;
 } // namespace webrtc
 
 namespace Webrtc::details {
@@ -43,8 +39,6 @@ public:
 	~AudioDeviceOpenAL();
 
 	[[nodiscard]] Fn<void(DeviceResolvedId)> setDeviceIdCallback();
-	void setLoopbackCaptureDeviceId(QString id);
-	void setLoopbackCaptureDeviceIds(std::vector<QString> ids);
 
 	int32_t ActiveAudioLayer(AudioLayer *audioLayer) const override;
 	int32_t RegisterAudioCallback(
@@ -191,7 +185,7 @@ private:
 		bool playing);
 	[[nodiscard]] crl::time queryRecordingLatencyMs();
 
-	rtc::Thread *_thread = nullptr;
+	webrtc::Thread *_thread = nullptr;
 	webrtc::AudioDeviceBuffer _audioDeviceBuffer;
 	std::unique_ptr<Data> _data;
 
@@ -201,6 +195,7 @@ private:
 	ALCcontext *_playoutContext = nullptr;
 	crl::time _playoutLatency = 0;
 	int _playoutChannels = 2;
+	int _playoutFrequency = 0;
 	bool _playoutInitialized = false;
 	bool _playoutFailed = false;
 
@@ -212,15 +207,11 @@ private:
 	bool _speakerInitialized = false;
 	bool _microphoneInitialized = false;
 	bool _initialized = false;
-	bool _loopbackOnly = false;
-	std::vector<QString> _loopbackCaptureDeviceIds;
-	int _loopbackCaptureDeviceIndex = 0;
-	bool _rotateLoopbackCaptureDevice = false;
 	bool _recordingLoopback = false;
 	int _recordingChannels = 1;
 
 #ifdef WEBRTC_LINUX
-	rtc::scoped_refptr<webrtc::AudioProcessing> _loopbackAudioProcessing;
+	webrtc::scoped_refptr<webrtc::AudioProcessing> _loopbackAudioProcessing;
 	std::unique_ptr<webrtc::AudioFrame> _loopbackCapturedFrame;
 	std::unique_ptr<webrtc::AudioFrame> _loopbackRenderedFrame;
 #endif // WEBRTC_LINUX

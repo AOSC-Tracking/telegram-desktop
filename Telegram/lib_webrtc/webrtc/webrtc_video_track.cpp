@@ -13,11 +13,23 @@
 
 #include <api/video/video_sink_interface.h>
 #include <api/video/video_frame.h>
+#include <api/video/i420_buffer.h>
+
+#include <mutex>
 
 namespace Webrtc {
 namespace {
 
 constexpr auto kDropFramesWhileInactive = 5 * crl::time(1000);
+
+[[nodiscard]] webrtc::VideoRotation ToVideoRotation(int rotation) {
+	switch (rotation) {
+	case 90: return webrtc::kVideoRotation_90;
+	case 180: return webrtc::kVideoRotation_180;
+	case 270: return webrtc::kVideoRotation_270;
+	}
+	return webrtc::kVideoRotation_0;
+}
 
 [[nodiscard]] bool GoodForRequest(
 		const QImage &image,
@@ -169,7 +181,7 @@ struct VideoTrack::Frame {
 
 	QImage original;
 	QImage prepared;
-	rtc::scoped_refptr<webrtc::I420BufferInterface> native;
+	webrtc::scoped_refptr<webrtc::I420BufferInterface> native;
 	FrameYUV420 yuv420;
 	FrameRequest request = FrameRequest::NonStrict();
 	FrameFormat format = FrameFormat::None;
@@ -181,7 +193,7 @@ struct VideoTrack::Frame {
 };
 
 class VideoTrack::Sink final
-	: public rtc::VideoSinkInterface<webrtc::VideoFrame>
+	: public SinkInterface
 	, public std::enable_shared_from_this<Sink> {
 public:
 	explicit Sink(bool requireARGB32);
@@ -221,6 +233,7 @@ private:
 		not_null<Frame*> frame);
 	void notifyFrameDecoded();
 
+	std::mutex _mutex;
 	FFmpeg::SwscalePointer _decodeContext;
 
 	std::atomic<int> _counter = 0;
@@ -242,6 +255,7 @@ VideoTrack::Sink::Sink(bool requireARGB32) {
 }
 
 void VideoTrack::Sink::OnFrame(const webrtc::VideoFrame &nativeVideoFrame) {
+	const auto lock = std::lock_guard(_mutex);
 	const auto decode = nextFrameForDecode();
 	if (decodeFrame(nativeVideoFrame, decode.frame)) {
 		PrepareFrameByRequests(decode.frame, nativeVideoFrame.rotation());
@@ -456,8 +470,7 @@ rpl::producer<> VideoTrack::renderNextFrame() const {
 		_state.changes() | rpl::to_empty);
 }
 
-auto VideoTrack::sink()
--> std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> {
+std::shared_ptr<SinkInterface> VideoTrack::sink() {
 	return _sink;
 }
 
@@ -578,6 +591,25 @@ void VideoTrack::PrepareFrameByRequests(
 			frame->request,
 			std::move(frame->prepared));
 	}
+}
+
+void PushFrame(
+		const std::shared_ptr<SinkInterface> &sink,
+		not_null<const AVFrame*> frame,
+		int rotation) {
+	const auto buffer = webrtc::I420Buffer::Copy(
+		frame->width,
+		frame->height,
+		frame->data[0],
+		frame->linesize[0],
+		frame->data[1],
+		frame->linesize[1],
+		frame->data[2],
+		frame->linesize[2]);
+	sink->OnFrame(webrtc::VideoFrame::Builder()
+		.set_video_frame_buffer(buffer)
+		.set_rotation(ToVideoRotation(rotation))
+		.build());
 }
 
 } // namespace Webrtc
